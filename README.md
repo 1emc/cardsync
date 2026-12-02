@@ -162,6 +162,9 @@ Terminal einfügen** – nur an den markierten Stellen trägst du eigene Werte e
 > Auf macOS funktioniert Weg A ebenfalls mit [Docker Desktop](https://docs.docker.com/desktop/).
 > Lass dort in allen Befehlen das `sudo` vor `docker` weg und überspringe Schritt A1.
 > Arbeitest du als `root` ohne installiertes `sudo`, lass `sudo` ebenfalls weg.
+> Unter **Windows mit WSL 2** (Ubuntu) funktioniert Weg A wie beschrieben; die
+> WSL-Warnung des Docker-Installationsskripts kannst du ignorieren. Alternativ
+> Docker Desktop mit WSL-Integration nutzen und Schritt A1 überspringen.
 
 ### A: Installation mit Docker (empfohlen)
 
@@ -186,8 +189,16 @@ sudo docker compose version && jq --version && openssl version
 
 #### A2. galcard herunterladen
 
+Der Block lädt galcard nach `~/cardsync` herunter. Ist das Verzeichnis schon
+vorhanden (z. B. von einem früheren Versuch), wird es stattdessen auf den neuesten
+Stand gebracht:
+
 ```bash
-git clone https://github.com/1emc/cardsync.git ~/cardsync
+if [ -d ~/cardsync/.git ]; then
+  git -C ~/cardsync checkout main && git -C ~/cardsync pull --ff-only
+else
+  git clone https://github.com/1emc/cardsync.git ~/cardsync
+fi
 ```
 
 ```bash
@@ -451,6 +462,9 @@ sudo docker compose --profile api --profile https down -v
 | Problem | Lösung |
 |---|---|
 | `permission denied ... docker.sock` | Befehl mit `sudo` ausführen. |
+| Build bricht bei `RUN cargo audit` ab (z. B. mit `quick-xml 0.36.2`) | Der Code ist veraltet. Block aus [A2](#a2-galcard-herunterladen) erneut ausführen und neu bauen. |
+| `port is already allocated` bzw. `address already in use` (3000 oder 5432) | Ein anderer Dienst belegt den Port, z. B. ein laufendes `cargo run` oder ein PostgreSQL-Container aus einem anderen Verzeichnis. Anzeigen mit `sudo ss -tlpn \| grep -E ':3000\|:5432'` und `sudo docker ps`, dann beenden. |
+| Health-Check meldet `ok`, aber `docker compose ps` ist leer | Auf Port 3000 antwortet ein anderer galcard-Prozess (z. B. `cargo run`). Den beenden: `pkill -f target/debug/api` |
 | `ADMIN_API_TOKEN fehlt in .env` | Schritt A3 im Verzeichnis `~/cardsync` ausführen. |
 | `curl: (7) Failed to connect to localhost port 3000` | Dienst startet noch oder ist abgestürzt: `sudo docker compose --profile api logs api` |
 | `401 Unauthorized` bei Admin-Befehlen | Block mit `ADMIN_TOKEN` aus A5 im aktuellen Terminal erneut ausführen. |
