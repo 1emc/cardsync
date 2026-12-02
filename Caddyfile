@@ -1,0 +1,10 @@
+# HTTPS-Reverse-Proxy für galcard. Caddy holt das TLS-Zertifikat automatisch
+# (Let's Encrypt), sobald GALCARD_DOMAIN per DNS auf diesen Server zeigt und
+# die Ports 80 und 443 aus dem Internet erreichbar sind.
+{$GALCARD_DOMAIN} {
+	encode gzip
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy api:3000
+}

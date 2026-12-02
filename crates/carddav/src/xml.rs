@@ -13,7 +13,7 @@ pub struct DavResource {
 #[derive(Debug, thiserror::Error)]
 pub enum XmlBuildError {
     #[error(transparent)]
-    Xml(#[from] quick_xml::Error),
+    Io(#[from] std::io::Error),
     #[error(transparent)]
     Utf8(#[from] FromUtf8Error),
 }
@@ -36,20 +36,20 @@ fn write_text(
     w: &mut Writer<Cursor<Vec<u8>>>,
     name: &str,
     text: &str,
-) -> Result<(), quick_xml::Error> {
+) -> Result<(), std::io::Error> {
     w.write_event(Event::Start(BytesStart::new(name)))?;
     w.write_event(Event::Text(BytesText::new(text)))?;
     w.write_event(Event::End(BytesEnd::new(name)))?;
     Ok(())
 }
-fn empty(w: &mut Writer<Cursor<Vec<u8>>>, name: &str) -> Result<(), quick_xml::Error> {
+fn empty(w: &mut Writer<Cursor<Vec<u8>>>, name: &str) -> Result<(), std::io::Error> {
     w.write_event(Event::Empty(BytesStart::new(name)))?;
     Ok(())
 }
 fn write_response(
     w: &mut Writer<Cursor<Vec<u8>>>,
     r: &DavResource,
-) -> Result<(), quick_xml::Error> {
+) -> Result<(), std::io::Error> {
     w.write_event(Event::Start(BytesStart::new("D:response")))?;
     write_text(w, "D:href", &r.href)?;
     w.write_event(Event::Start(BytesStart::new("D:propstat")))?;

@@ -166,3 +166,6 @@ cython_debug/
 .env
 *.log
 .DS_Store
+
+# galcard database backups (contain personal data)
+galcard-backup-*.sql

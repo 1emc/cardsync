@@ -1,0 +1,14 @@
+# cargo-audit configuration (read automatically by `cargo audit`, also in the Dockerfile build).
+#
+# The advisories below affect crates that only appear in Cargo.lock because
+# sqlx-macros-core lists every database driver (MySQL, SQLite) as a dependency.
+# galcard only enables the `postgres` feature, so these crates are never
+# compiled or linked. Verify with:
+#   cargo tree --target all -i rsa             -> "did not match any packages"
+#   cargo tree --target all -i libsqlite3-sys  -> "did not match any packages"
+# Re-check whenever sqlx is upgraded or database features change.
+[advisories]
+ignore = [
+    "RUSTSEC-2023-0071", # rsa: Marvin Attack (via sqlx-mysql, not compiled; no patched release yet)
+    "RUSTSEC-2026-0459", # libsqlite3-sys: bundled SQLite CVE (via sqlx-sqlite, not compiled)
+]
