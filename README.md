@@ -2,6 +2,8 @@
 
 galcard ist ein experimenteller Privacy-First GAL-to-CardDAV Dienst in Rust. Der Dienst liest GAL-ähnliche Benutzerinformationen aus Microsoft 365 über Microsoft Graph, cached sie mandantenfähig in PostgreSQL und stellt sie iOS/iPadOS als read-only CardDAV-Adressbuch bereit.
 
+> **Direkt loslegen:** [Installation](#installation) – Schritt für Schritt mit Copy-&-Paste-Befehlen.
+
 ## Was ist galcard?
 
 Der MVP bildet diesen technischen Flow ab:
@@ -22,6 +24,7 @@ iOS Kontakte App
 - read-only CardDAV
 - not production ready yet
 - kein Admin-Portal, kein Billing, kein LDAP, keine Kontaktfotos
+- Kompatibilität mit der iOS-Kontakte-App noch nicht auf echten Geräten verifiziert
 
 ## Architektur
 
@@ -145,149 +148,390 @@ Password: generated-app-password
 UseSSL: true
 ```
 
-## Schnellstart (lokal)
+## Installation
 
-In wenigen Minuten von Null zu einem abfragbaren CardDAV-Adressbuch – ganz ohne
-Microsoft 365. Für die ersten Schritte genügen Testkontakte; der Microsoft Graph
-Sync ist optional und in [Microsoft App Registration](#microsoft-app-registration-und-externe-anforderungen)
-beschrieben.
+Diese Anleitung bringt galcard auf einem frischen Linux-Server (Ubuntu 22.04/24.04
+oder Debian 12) zum Laufen. **Jeder Block lässt sich unverändert kopieren und im
+Terminal einfügen** – nur an den markierten Stellen trägst du eigene Werte ein.
 
-### Voraussetzungen
+| Weg | Für wen | Benötigt |
+|---|---|---|
+| [A: Docker (empfohlen)](#a-installation-mit-docker-empfohlen) | Testen und Betrieb auf einem Server | nur Docker |
+| [B: Lokale Entwicklung](#b-lokale-entwicklung-mit-rust) | Entwickler, die am Code arbeiten | Docker + Rust |
 
-- Rust Toolchain (`cargo`, Edition 2021)
-- Docker und Docker Compose (für PostgreSQL)
-- `curl` und optional `openssl` (zum Erzeugen der Secrets)
+> Auf macOS funktioniert Weg A ebenfalls mit [Docker Desktop](https://docs.docker.com/desktop/).
+> Lass dort in allen Befehlen das `sudo` vor `docker` weg und überspringe Schritt A1.
+> Arbeitest du als `root` ohne installiertes `sudo`, lass `sudo` ebenfalls weg.
 
-#### Rust installieren (rustup, empfohlen)
+### A: Installation mit Docker (empfohlen)
 
-Rust am besten über `rustup` installieren, **nicht** über die Distro-Pakete:
-`apt install cargo` liefert je nach Distribution ein zu altes `rustc`
-(z. B. 1.85), das die Abhängigkeiten nicht baut.
+#### A1. Werkzeuge und Docker installieren
+
+```bash
+sudo apt-get update && sudo apt-get install -y git curl jq openssl ca-certificates
+```
+
+Docker mit dem offiziellen Installationsskript einrichten (überspringen, wenn
+`sudo docker compose version` bereits funktioniert):
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+```
+
+Prüfen, ob alles da ist:
+
+```bash
+sudo docker compose version && jq --version && openssl version
+```
+
+#### A2. galcard herunterladen
+
+```bash
+git clone https://github.com/1emc/cardsync.git ~/cardsync
+```
+
+```bash
+cd ~/cardsync
+```
+
+> Alle weiteren Befehle laufen im Verzeichnis `~/cardsync`. Öffnest du später
+> ein neues Terminal, wechsle zuerst wieder mit `cd ~/cardsync` dorthin.
+
+#### A3. Konfiguration mit sicheren Zufalls-Secrets anlegen
+
+Der folgende Block erzeugt die Datei `.env` mit zufälligen Passwörtern und
+Tokens. Eine bereits vorhandene `.env` wird **nicht** überschrieben.
+
+```bash
+if [ -e .env ]; then
+  echo ".env existiert bereits und wird NICHT überschrieben."
+else
+  PG_PASSWORD="$(openssl rand -hex 16)"
+  cat > .env <<EOF
+BIND_ADDR=127.0.0.1:3000
+PUBLIC_BASE_URL=http://localhost:3000
+POSTGRES_PASSWORD=${PG_PASSWORD}
+DATABASE_URL=postgres://galcard:${PG_PASSWORD}@localhost:5432/galcard
+ADMIN_API_TOKEN=$(openssl rand -hex 32)
+SUPPRESSION_SECRET=$(openssl rand -hex 32)
+MICROSOFT_TENANT_ID=
+MICROSOFT_CLIENT_ID=
+MICROSOFT_CLIENT_SECRET=
+GALCARD_DOMAIN=
+RUST_LOG=info
+EOF
+  chmod 600 .env
+  echo ".env mit zufälligen Secrets angelegt."
+fi
+```
+
+> **Sichere die Datei `.env`** (z. B. im Passwort-Manager). `SUPPRESSION_SECRET`
+> darf sich nie ändern, sonst greifen gespeicherte Opt-outs nicht mehr, und
+> `POSTGRES_PASSWORD` wird beim ersten Start fest in die Datenbank übernommen.
+
+#### A4. galcard bauen und starten
+
+Der erste Build dauert je nach Server 3–10 Minuten. Dabei prüft `cargo audit`
+alle Abhängigkeiten auf bekannte Sicherheitslücken.
+
+```bash
+sudo docker compose --profile api up -d --build
+```
+
+Warten, bis der Dienst antwortet (gibt `{"status":"ok"}` aus):
+
+```bash
+for i in $(seq 1 60); do curl -fs http://localhost:3000/health && break; sleep 2; done; echo
+```
+
+Status der Container ansehen:
+
+```bash
+sudo docker compose --profile api ps
+```
+
+Datenbank und API lauschen bewusst nur auf `127.0.0.1`. Von außen (z. B. vom
+iPhone) ist galcard erst über HTTPS erreichbar, siehe [A7](#a7-https-mit-eigener-domain-für-iphone-und-ipad).
+
+#### A5. Ausprobieren ohne Microsoft 365
+
+Zuerst Admin-Token und Adresse in die Shell laden. **Diesen Block in jedem neuen
+Terminal einmal ausführen**, bevor du die übrigen API-Befehle nutzt:
+
+```bash
+cd ~/cardsync
+ADMIN_TOKEN="$(grep '^ADMIN_API_TOKEN=' .env | cut -d= -f2-)"
+BASE="http://localhost:3000"
+```
+
+Einen Mandanten (Tenant) anlegen und seine ID merken:
+
+```bash
+TENANT_ID="$(curl -fsS -X POST "$BASE/admin/tenants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"slug":"demo","display_name":"Demo GmbH"}' | jq -r .id)"
+echo "Tenant-ID: $TENANT_ID"
+```
+
+Einen Testkontakt anlegen:
+
+```bash
+curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/test-contacts" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"display_name":"Max Mustermann","given_name":"Max","surname":"Mustermann","email":"max.mustermann@example.com","business_phone":"+49 30 1234567","company_name":"Demo GmbH","job_title":"IT-Leitung"}' | jq .
+```
+
+Einen CardDAV-Zugang anlegen. **Das Passwort wird nur dieses eine Mal angezeigt** –
+notiere es:
+
+```bash
+CARDDAV_PASSWORD="$(curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/carddav-users" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"iphone","addressbook_slug":"default"}' | jq -r .password)"
+echo "Benutzer: iphone"
+echo "Passwort: $CARDDAV_PASSWORD"
+```
+
+Das Adressbuch per CardDAV abrufen – die Ausgabe enthält die vCard von Max Mustermann:
+
+```bash
+curl -fsS -X REPORT -u "iphone:$CARDDAV_PASSWORD" "$BASE/carddav/demo/default/"
+```
+
+> Den Slug `demo` und den Benutzernamen `iphone` kannst du frei wählen (Slug:
+> nur Kleinbuchstaben, Ziffern und `-`). Ein Slug kann nur einmal vergeben werden.
+
+#### A6. Microsoft 365 anbinden (optional)
+
+1. App Registration in Microsoft Entra anlegen, wie im Abschnitt
+   [Microsoft App Registration](#microsoft-app-registration-und-externe-anforderungen)
+   beschrieben (Application Permission `User.Read.All` plus Admin Consent).
+2. Die drei Werte in `.env` eintragen – **ersetze die Platzhalter** in diesem Block
+   durch deine Werte, bevor du ihn ausführst:
+
+```bash
+sed -i \
+  -e 's|^MICROSOFT_TENANT_ID=.*|MICROSOFT_TENANT_ID=DEINE-TENANT-ID|' \
+  -e 's|^MICROSOFT_CLIENT_ID=.*|MICROSOFT_CLIENT_ID=DEINE-CLIENT-ID|' \
+  -e 's|^MICROSOFT_CLIENT_SECRET=.*|MICROSOFT_CLIENT_SECRET=DEIN-CLIENT-SECRET|' \
+  .env
+```
+
+3. galcard mit der neuen Konfiguration neu starten:
+
+```bash
+sudo docker compose --profile api up -d
+```
+
+4. Synchronisation für den Tenant starten (vorher den Block mit `ADMIN_TOKEN`
+   aus A5 ausführen). Die Tenant-ID ermittelt der Befehl selbst über den Slug `demo`:
+
+```bash
+TENANT_ID="$(curl -fsS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" | jq -r '.[] | select(.slug=="demo") | .id')"
+curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/sync" -H "Authorization: Bearer $ADMIN_TOKEN" | jq .
+```
+
+> Die Synchronisation läuft im MVP nur, wenn du diesen Befehl aufrufst. Für einen
+> regelmäßigen Abgleich kannst du ihn z. B. per `cron` ausführen.
+
+#### A7. HTTPS mit eigener Domain (für iPhone und iPad)
+
+iOS verlangt für CardDAV eine HTTPS-Verbindung mit gültigem Zertifikat. Dafür ist
+[Caddy](https://caddyserver.com/) bereits vorkonfiguriert und holt das Zertifikat
+automatisch bei Let's Encrypt.
+
+Voraussetzungen:
+
+- Ein DNS-Eintrag (A/AAAA), z. B. `carddav.example.com`, zeigt auf diesen Server.
+- Die Ports **80** und **443** sind aus dem Internet erreichbar.
+
+Domain eintragen – **ersetze `carddav.example.com`** durch deine Domain:
+
+```bash
+sed -i 's|^GALCARD_DOMAIN=.*|GALCARD_DOMAIN=carddav.example.com|' .env
+```
+
+Falls die Firewall `ufw` aktiv ist, die Ports freigeben:
+
+```bash
+sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
+```
+
+HTTPS-Proxy zusätzlich starten:
+
+```bash
+sudo docker compose --profile api --profile https up -d
+```
+
+Prüfen – das erste Zertifikat kann bis zu einer Minute dauern (gibt `{"status":"ok"}` aus):
+
+```bash
+for i in $(seq 1 30); do curl -fs "https://$(grep '^GALCARD_DOMAIN=' .env | cut -d= -f2-)/health" && break; sleep 3; done; echo
+```
+
+> Ab jetzt bei allen `docker compose`-Befehlen `--profile api --profile https`
+> angeben, damit Caddy mitläuft.
+
+#### A8. Adressbuch auf dem iPhone einrichten
+
+Auf dem iPhone/iPad: **Einstellungen → Apps → Kontakte → Accounts → Account
+hinzufügen → Andere → CardDAV-Account hinzufügen** (bei älteren iOS-Versionen
+**Einstellungen → Kontakte → Accounts**).
+
+| Feld | Wert |
+|---|---|
+| Server | deine Domain, z. B. `carddav.example.com` |
+| Benutzername | `iphone` (aus A5) |
+| Passwort | das Passwort aus A5 |
+| Beschreibung | z. B. `Firmenadressbuch` |
+
+Klappt die automatische Erkennung nicht, unter **Erweiterte Einstellungen** die
+Account-URL `https://carddav.example.com/carddav/demo/default/` eintragen.
+
+> Hinweis: galcard ist ein MVP. Die Kompatibilität mit der iOS-Kontakte-App ist
+> noch nicht auf echten Geräten verifiziert (siehe [Status](#status)).
+
+#### Betrieb: Logs, Update, Backup, Deinstallation
+
+Wenn du HTTPS (A7) nutzt, hänge bei den folgenden Befehlen zusätzlich
+`--profile https` an.
+
+Logs ansehen (beenden mit `Strg+C`):
+
+```bash
+sudo docker compose --profile api logs -f api
+```
+
+Auf die neueste Version aktualisieren:
+
+```bash
+cd ~/cardsync && git pull && sudo docker compose --profile api up -d --build
+```
+
+Datenbank sichern (erzeugt eine Datei mit Datum im Namen). Die Sicherung enthält
+personenbezogene Kontaktdaten – geschützt aufbewahren und zusammen mit `.env` sichern:
+
+```bash
+sudo docker compose exec -T postgres pg_dump -U galcard galcard > "galcard-backup-$(date +%F).sql"
+```
+
+Sicherung zurückspielen – **ersetzt den aktuellen Datenbestand komplett**. Zuerst
+den Dateinamen der Sicherung setzen (anpassen):
+
+```bash
+BACKUP_FILE="galcard-backup-JJJJ-MM-TT.sql"
+```
+
+Dann API stoppen, Datenbank leeren, Sicherung einspielen und wieder starten:
+
+```bash
+sudo docker compose --profile api stop api
+sudo docker compose exec -T postgres psql -U galcard -d postgres -c "DROP DATABASE galcard" -c "CREATE DATABASE galcard OWNER galcard"
+sudo docker compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U galcard galcard < "$BACKUP_FILE"
+sudo docker compose --profile api up -d
+```
+
+Stoppen (Daten bleiben erhalten):
+
+```bash
+sudo docker compose --profile api --profile https down
+```
+
+Komplett entfernen – **löscht alle Daten unwiderruflich**:
+
+```bash
+sudo docker compose --profile api --profile https down -v
+```
+
+#### Fehlerbehebung
+
+| Problem | Lösung |
+|---|---|
+| `permission denied ... docker.sock` | Befehl mit `sudo` ausführen. |
+| `ADMIN_API_TOKEN fehlt in .env` | Schritt A3 im Verzeichnis `~/cardsync` ausführen. |
+| `curl: (7) Failed to connect to localhost port 3000` | Dienst startet noch oder ist abgestürzt: `sudo docker compose --profile api logs api` |
+| `401 Unauthorized` bei Admin-Befehlen | Block mit `ADMIN_TOKEN` aus A5 im aktuellen Terminal erneut ausführen. |
+| `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). |
+| Tenant anlegen schlägt fehl | Der Slug ist schon vergeben – anderen Slug wählen. |
+| Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
+| Sync liefert `500 Internal Server Error` | Microsoft-Zugangsdaten in `.env`, `User.Read.All` und Admin Consent prüfen; Details: `sudo docker compose --profile api logs api` |
+| Caddy bekommt kein Zertifikat | DNS-Eintrag und offene Ports 80/443 prüfen: `sudo docker compose --profile https logs caddy` |
+
+### B: Lokale Entwicklung mit Rust
+
+Für die Arbeit am Code läuft nur PostgreSQL im Container, die API direkt mit `cargo`.
+
+#### B1. Rust installieren (rustup)
+
+Rust über `rustup` installieren, **nicht** über die Distro-Pakete (`apt install
+cargo` liefert je nach Distribution ein zu altes `rustc`). Benötigt wird
+mindestens rustc 1.85.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-source "$HOME/.cargo/env"
-rustc --version   # sollte aktuelles stable anzeigen
 ```
-
-> Die mitgelieferte `Cargo.lock` ist zusätzlich auf rustc-1.85-kompatible
-> Versionen gepinnt. Mit einem aktuellen `rustup`-stable funktioniert der Build
-> aber ohne Sonderbehandlung.
-
-#### Docker installieren
-
-Installationsanleitung für die jeweilige Distribution:
-<https://docs.docker.com/engine/install/>. Auf Debian/Ubuntu nutzt du das
-`docker-compose-plugin` (Befehl `docker compose`, nicht `docker-compose`).
-
-Wenn dein Benutzer nicht in der `docker`-Gruppe ist, brauchen die folgenden
-`docker`-Befehle ein vorangestelltes `sudo`. Dauerhaft ohne `sudo`:
 
 ```bash
-sudo usermod -aG docker "$USER"   # danach neu anmelden
+source "$HOME/.cargo/env" && rustc --version
 ```
 
-### Schritt 1: PostgreSQL starten
+Außerdem werden Docker, `git`, `jq` und `openssl` benötigt – siehe Schritte
+[A1](#a1-werkzeuge-und-docker-installieren) bis [A3](#a3-konfiguration-mit-sicheren-zufalls-secrets-anlegen)
+(Repository klonen und `.env` anlegen).
+
+#### B2. Datenbank starten und API ausführen
 
 ```bash
-docker compose up -d postgres   # ggf. mit sudo
+cd ~/cardsync && sudo docker compose up -d postgres
 ```
-
-### Schritt 2: Konfiguration anlegen
-
-```bash
-cp .env.example .env
-```
-
-Wichtig: `ADMIN_API_TOKEN` und `SUPPRESSION_SECRET` müssen jeweils mindestens
-**32 Zeichen** lang sein, sonst startet der Dienst nicht. Die Platzhalter in
-`.env.example` erfüllen diese Länge für lokale Tests. Für alles andere starke
-Werte erzeugen:
-
-```bash
-echo "ADMIN_API_TOKEN=$(openssl rand -hex 32)" >> .env
-echo "SUPPRESSION_SECRET=$(openssl rand -hex 32)" >> .env
-```
-
-> Hinweis: `SUPPRESSION_SECRET` muss stabil bleiben. Ein nachträglicher Wechsel
-> erzeugt andere HMAC-Werte und entwertet bestehende Suppression-Einträge.
-
-### Schritt 3: API starten
 
 ```bash
 cargo run -p api
 ```
 
-Die Datenbank-Migrationen werden beim Start automatisch ausgeführt. Sobald
-`starting galcard api` im Log erscheint, läuft der Dienst auf der in `BIND_ADDR`
-konfigurierten Adresse (Standard `127.0.0.1:3000`).
+Die Migrationen laufen beim Start automatisch. Sobald `starting galcard api` im
+Log steht, läuft der Dienst auf `127.0.0.1:3000`. Der Prozess läuft im
+Vordergrund – für die Befehle aus [A5](#a5-ausprobieren-ohne-microsoft-365) ein
+zweites Terminal öffnen.
 
-Der Prozess läuft im Vordergrund. Für die folgenden `curl`-Beispiele ein
-zweites Terminal öffnen – oder den Dienst mit `cargo run -p api &` im
-Hintergrund starten.
-
-### Schritt 4: Health-Check
+#### B3. Tests und Sicherheitsprüfung
 
 ```bash
-curl http://localhost:3000/health
+cargo test --workspace
 ```
-
-### Schritt 5: Komplettbeispiel ohne Microsoft 365
-
-Das folgende Skript legt einen Tenant, einen Testkontakt und einen CardDAV-User
-an und ruft das Adressbuch anschließend per CardDAV ab. Es nutzt das Admin-Token
-aus `.env.example`; bei eigenen Secrets entsprechend anpassen.
 
 ```bash
-ADMIN_TOKEN="dev-admin-token-change-me-to-32plus-chars"
-BASE="http://localhost:3000"
-
-# 1) Tenant anlegen und dessen ID merken
-TENANT_ID=$(curl -s -X POST "$BASE/admin/tenants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"slug":"demo","display_name":"Demo Tenant"}' | jq -r .id)
-
-# 2) Testkontakt anlegen
-curl -s -X POST "$BASE/admin/tenants/$TENANT_ID/test-contacts" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"display_name":"Max Mustermann","given_name":"Max","surname":"Mustermann","email":"max.mustermann@example.com","company_name":"Example GmbH","job_title":"IT Administrator"}'
-
-# 3) CardDAV-User anlegen – das Passwort wird nur EINMAL zurückgegeben
-curl -s -X POST "$BASE/admin/tenants/$TENANT_ID/carddav-users" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"ios-demo","addressbook_slug":"default"}'
-
-# 4) Adressbuch per CardDAV abfragen (Passwort aus Schritt 3 einsetzen)
-curl -s -X REPORT -u ios-demo:DAS_PASSWORT_AUS_SCHRITT_3 \
-  "$BASE/carddav/demo/default/"
+cargo install cargo-audit --locked && cargo audit
 ```
 
-### Optional: kompletter Stack im Container
-
-```bash
-docker compose --profile api up --build
-```
+`cargo audit` liest Ausnahmen aus `.cargo/audit.toml`. Dort sind nur Advisories
+für Crates eingetragen, die lediglich in `Cargo.lock` stehen, aber nie kompiliert
+werden (Begründung in der Datei).
 
 ## Konfiguration
 
 Alle Secrets kommen aus Umgebungsvariablen:
 
-```text
-DATABASE_URL
-ADMIN_API_TOKEN
-MICROSOFT_TENANT_ID
-MICROSOFT_CLIENT_ID
-MICROSOFT_CLIENT_SECRET
-SUPPRESSION_SECRET
-RUST_LOG
-BIND_ADDR
-PUBLIC_BASE_URL
-```
+| Variable | Pflicht | Bedeutung |
+|---|---|---|
+| `DATABASE_URL` | ja | PostgreSQL-Verbindung (für `cargo run`; im Container setzt `docker-compose.yml` sie selbst) |
+| `POSTGRES_PASSWORD` | Docker | Passwort der Datenbank in `docker-compose.yml`, muss zu `DATABASE_URL` passen |
+| `ADMIN_API_TOKEN` | ja | Bearer-Token für die Admin API, mindestens 32 Zeichen |
+| `SUPPRESSION_SECRET` | ja | HMAC-Secret für Opt-outs, mindestens 32 Zeichen, darf sich nie ändern |
+| `MICROSOFT_TENANT_ID` | für Sync | Entra Tenant ID |
+| `MICROSOFT_CLIENT_ID` | für Sync | Application (Client) ID der App Registration |
+| `MICROSOFT_CLIENT_SECRET` | für Sync | Client Secret der App Registration |
+| `GALCARD_DOMAIN` | für HTTPS | Domain für Caddy (`--profile https`) |
+| `BIND_ADDR` | nein | Listen-Adresse, Standard `127.0.0.1:3000` |
+| `PUBLIC_BASE_URL` | nein | Öffentliche Basis-URL, Standard `http://localhost:3000` |
+| `RUST_LOG` | nein | Log-Level, z. B. `info` |
 
 Siehe `.env.example`. Dort stehen nur Entwicklungsplatzhalter, keine echten Secrets.
+Die Anleitung in [A3](#a3-konfiguration-mit-sicheren-zufalls-secrets-anlegen) erzeugt
+eine `.env` mit starken Zufallswerten.
 
 ## Datenbank Migrationen
 
@@ -421,7 +665,8 @@ Microsoft 365 Tenant mit Admin Consent
 
 ### Reverse Proxy
 
-Empfohlen sind Caddy, nginx oder Traefik für:
+Für den Docker-Betrieb ist Caddy bereits enthalten (`docker compose --profile https`,
+siehe [A7](#a7-https-mit-eigener-domain-für-iphone-und-ipad)). Allgemein empfohlen sind Caddy, nginx oder Traefik für:
 
 - TLS-Terminierung.
 - Forwarded Headers.

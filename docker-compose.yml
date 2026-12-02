@@ -1,12 +1,16 @@
+# Werte wie ADMIN_API_TOKEN kommen aus der Datei .env im selben Verzeichnis
+# (Docker Compose liest sie automatisch). Siehe README, Abschnitt "Installation".
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: galcard
-      POSTGRES_PASSWORD: galcard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-galcard}
       POSTGRES_DB: galcard
     ports:
-      - "5432:5432"
+      # Nur lokal erreichbar; für die Rust-Entwicklung auf dem Host.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -17,19 +21,43 @@ services:
 
   api:
     build: .
+    image: galcard-api:local
     profiles: ["api"]
+    restart: unless-stopped
     environment:
-      DATABASE_URL: postgres://galcard:galcard@postgres:5432/galcard
-      ADMIN_API_TOKEN: dev-admin-token-change-me-32-bytes-min
-      SUPPRESSION_SECRET: dev-suppression-secret-change-me-32-bytes-min
+      DATABASE_URL: postgres://galcard:${POSTGRES_PASSWORD:-galcard}@postgres:5432/galcard
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?ADMIN_API_TOKEN fehlt in .env}
+      SUPPRESSION_SECRET: ${SUPPRESSION_SECRET:?SUPPRESSION_SECRET fehlt in .env}
+      MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
       BIND_ADDR: 0.0.0.0:3000
-      PUBLIC_BASE_URL: http://localhost:3000
-      RUST_LOG: info
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      RUST_LOG: ${RUST_LOG:-info}
     ports:
-      - "3000:3000"
+      # Nur lokal erreichbar. Von außen (z. B. iPhone) nur über HTTPS (Profil "https").
+      - "127.0.0.1:3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
 
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      GALCARD_DOMAIN: ${GALCARD_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
+
 volumes:
   postgres-data:
+  caddy-data:
+  caddy-config:
