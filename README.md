@@ -275,41 +275,56 @@ ADMIN_TOKEN="$(grep '^ADMIN_API_TOKEN=' .env | cut -d= -f2-)"
 BASE="http://localhost:3000"
 ```
 
-Einen Mandanten (Tenant) anlegen und seine ID merken:
+> **Die folgenden Blöcke bauen aufeinander auf** (sie merken sich `TENANT_ID` und
+> `CARDDAV_PASSWORD` in der Shell). Führe sie der Reihe nach im selben Terminal aus.
+
+Einen Mandanten (Tenant) mit dem Kürzel `demo` anlegen und seine ID merken. Gibt es
+ihn schon, wird der vorhandene verwendet:
 
 ```bash
-TENANT_ID="$(curl -fsS -X POST "$BASE/admin/tenants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"slug":"demo","display_name":"Demo GmbH"}' | jq -r .id)"
-echo "Tenant-ID: $TENANT_ID"
+TENANT_ID="$(curl -sS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" | jq -r '.[]? | select(.slug=="demo") | .id')"
+if [ -z "$TENANT_ID" ]; then
+  RESPONSE="$(curl -sS -X POST "$BASE/admin/tenants" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"slug":"demo","display_name":"Demo GmbH"}')"
+  TENANT_ID="$(echo "$RESPONSE" | jq -r '.id // empty')"
+fi
+if [ -n "$TENANT_ID" ]; then echo "Tenant-ID: $TENANT_ID"; else echo "FEHLER: ${RESPONSE:-Admin-Token prüfen}"; fi
 ```
 
 Einen Testkontakt anlegen:
 
 ```bash
-curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/test-contacts" \
+curl -sS --fail-with-body -X POST "$BASE/admin/tenants/${TENANT_ID:?zuerst den Tenant-Block ausführen}/test-contacts" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"display_name":"Max Mustermann","given_name":"Max","surname":"Mustermann","email":"max.mustermann@example.com","business_phone":"+49 30 1234567","company_name":"Demo GmbH","job_title":"IT-Leitung"}' | jq .
 ```
 
 Einen CardDAV-Zugang anlegen. **Das Passwort wird nur dieses eine Mal angezeigt** –
-notiere es:
+notiere es. Meldet der Block `internal server error`, gibt es den Benutzernamen schon:
+dann in der ersten Zeile einen anderen Namen eintragen (z. B. `iphone2`) und erneut ausführen.
 
 ```bash
-CARDDAV_PASSWORD="$(curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/carddav-users" \
+CARDDAV_USER="iphone"
+RESPONSE="$(curl -sS -X POST "$BASE/admin/tenants/${TENANT_ID:?zuerst den Tenant-Block ausführen}/carddav-users" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"username":"iphone","addressbook_slug":"default"}' | jq -r .password)"
-echo "Benutzer: iphone"
-echo "Passwort: $CARDDAV_PASSWORD"
+  -d "{\"username\":\"$CARDDAV_USER\",\"addressbook_slug\":\"default\"}")"
+CARDDAV_PASSWORD="$(echo "$RESPONSE" | jq -r '.password // empty')"
+if [ -n "$CARDDAV_PASSWORD" ]; then
+  echo "Benutzer: $CARDDAV_USER"
+  echo "Passwort: $CARDDAV_PASSWORD"
+else
+  echo "FEHLER: $RESPONSE"
+fi
 ```
 
 Das Adressbuch per CardDAV abrufen – die Ausgabe enthält die vCard von Max Mustermann:
 
 ```bash
-curl -fsS -X REPORT -u "iphone:$CARDDAV_PASSWORD" "$BASE/carddav/demo/default/"
+curl -sS --fail-with-body -X REPORT -u "$CARDDAV_USER:${CARDDAV_PASSWORD:?zuerst den CardDAV-Zugang anlegen}" "$BASE/carddav/demo/default/"; echo
 ```
 
 > Den Slug `demo` und den Benutzernamen `iphone` kannst du frei wählen (Slug:
@@ -320,7 +335,7 @@ curl -fsS -X REPORT -u "iphone:$CARDDAV_PASSWORD" "$BASE/carddav/demo/default/"
 1. App Registration in Microsoft Entra anlegen, wie im Abschnitt
    [Microsoft App Registration](#microsoft-app-registration-und-externe-anforderungen)
    beschrieben (Application Permission `User.Read.All` plus Admin Consent).
-2. Die drei Werte in `.env` eintragen – **ersetze die Platzhalter** in diesem Block
+2. **Alle drei** Werte in `.env` eintragen (nur die Tenant ID reicht nicht) – **ersetze die Platzhalter** in diesem Block
    durch deine Werte, bevor du ihn ausführst:
 
 ```bash
@@ -341,9 +356,16 @@ sudo docker compose --profile api up -d
    aus A5 ausführen). Die Tenant-ID ermittelt der Befehl selbst über den Slug `demo`:
 
 ```bash
-TENANT_ID="$(curl -fsS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" | jq -r '.[] | select(.slug=="demo") | .id')"
-curl -fsS -X POST "$BASE/admin/tenants/$TENANT_ID/sync" -H "Authorization: Bearer $ADMIN_TOKEN" | jq .
+TENANT_ID="$(curl -sS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" | jq -r '.[]? | select(.slug=="demo") | .id')"
+if [ -z "$TENANT_ID" ]; then
+  echo "FEHLER: Tenant 'demo' nicht gefunden – zuerst den Tenant-Block aus A5 ausführen."
+else
+  curl -sS --fail-with-body -X POST "$BASE/admin/tenants/$TENANT_ID/sync" -H "Authorization: Bearer $ADMIN_TOKEN" | jq .
+fi
 ```
+
+Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users"}`.
+Bei einem Fehler steht der Grund im Feld `error`.
 
 > Die Synchronisation läuft im MVP nur, wenn du diesen Befehl aufrufst. Für einen
 > regelmäßigen Abgleich kannst du ihn z. B. per `cron` ausführen.
@@ -469,7 +491,8 @@ sudo docker compose --profile api --profile https down -v
 | `curl: (7) Failed to connect to localhost port 3000` | Dienst startet noch oder ist abgestürzt: `sudo docker compose --profile api logs api` |
 | `401 Unauthorized` bei Admin-Befehlen | Block mit `ADMIN_TOKEN` aus A5 im aktuellen Terminal erneut ausführen. |
 | `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). |
-| Tenant anlegen schlägt fehl | Der Slug ist schon vergeben – anderen Slug wählen. |
+| `TENANT_ID: zuerst den Tenant-Block ausführen` | Den Tenant-Block aus A5 im selben Terminal ausführen. Shell-Variablen gehen in einem neuen Terminal verloren. |
+| Sync meldet `Microsoft Graph credentials are not configured` | In `.env` fehlt mindestens einer der drei `MICROSOFT_*`-Werte. Ergänzen und `sudo docker compose --profile api up -d` ausführen. |
 | Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
 | Sync liefert `500 Internal Server Error` | Microsoft-Zugangsdaten in `.env`, `User.Read.All` und Admin Consent prüfen; Details: `sudo docker compose --profile api logs api` |
 | Caddy bekommt kein Zertifikat | DNS-Eintrag und offene Ports 80/443 prüfen: `sudo docker compose --profile https logs caddy` |
