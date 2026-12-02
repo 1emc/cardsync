@@ -303,7 +303,7 @@ curl -sS --fail-with-body -X POST "$BASE/admin/tenants/${TENANT_ID:?zuerst den T
 ```
 
 Einen CardDAV-Zugang anlegen. **Das Passwort wird nur dieses eine Mal angezeigt** –
-notiere es. Meldet der Block `internal server error`, gibt es den Benutzernamen schon:
+notiere es. Meldet der Block `username already exists for this tenant`, gibt es den Benutzernamen schon:
 dann in der ersten Zeile einen anderen Namen eintragen (z. B. `iphone2`) und erneut ausführen.
 
 ```bash

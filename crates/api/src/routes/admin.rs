@@ -1,6 +1,6 @@
 use crate::{
     app::AppState,
-    error::{ApiError, ApiResult},
+    error::{map_insert_error, ApiError, ApiResult},
 };
 use axum::{
     extract::{Path, State},
@@ -134,7 +134,8 @@ pub async fn create_tenant(
     validate_slug(&req.slug, "slug")?;
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, TenantRow>("INSERT INTO tenants (id, slug, display_name, microsoft_tenant_id) VALUES ($1,$2,$3,$4) RETURNING *")
-        .bind(id).bind(req.slug).bind(req.display_name).bind(req.microsoft_tenant_id).fetch_one(&state.db).await?;
+        .bind(id).bind(req.slug).bind(req.display_name).bind(req.microsoft_tenant_id).fetch_one(&state.db).await
+        .map_err(|e| map_insert_error(e, "tenant slug already exists"))?;
     Ok(Json(row.into()))
 }
 
@@ -164,7 +165,8 @@ pub async fn create_carddav_user(
     let addressbook = req.addressbook_slug.unwrap_or_else(|| "default".into());
     validate_slug(&addressbook, "addressbook_slug")?;
     sqlx::query("INSERT INTO carddav_users (id, tenant_id, username, password_hash, addressbook_slug) VALUES ($1,$2,$3,$4,$5)")
-        .bind(id).bind(tenant_id).bind(&req.username).bind(hash).bind(addressbook).execute(&state.db).await?;
+        .bind(id).bind(tenant_id).bind(&req.username).bind(hash).bind(addressbook).execute(&state.db).await
+        .map_err(|e| map_insert_error(e, "username already exists for this tenant"))?;
     Ok(Json(PasswordResponse {
         id,
         username: req.username,
@@ -205,7 +207,8 @@ pub async fn create_test_contact(
     };
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, ContactRow>("INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name, given_name, surname, email, user_principal_name, business_phone, mobile_phone, job_title, department, company_name, office_location, is_suppressed, last_seen_at) VALUES ($1,$2,'test',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now()) RETURNING *")
-        .bind(id).bind(tenant_id).bind(id.to_string()).bind(req.display_name).bind(req.given_name).bind(req.surname).bind(req.email).bind(req.user_principal_name).bind(req.business_phone).bind(req.mobile_phone).bind(req.job_title).bind(req.department).bind(req.company_name).bind(req.office_location).bind(suppressed).fetch_one(&state.db).await?;
+        .bind(id).bind(tenant_id).bind(id.to_string()).bind(req.display_name).bind(req.given_name).bind(req.surname).bind(req.email).bind(req.user_principal_name).bind(req.business_phone).bind(req.mobile_phone).bind(req.job_title).bind(req.department).bind(req.company_name).bind(req.office_location).bind(suppressed).fetch_one(&state.db).await
+        .map_err(|e| map_insert_error(e, "contact already exists"))?;
     Ok(Json(row.into()))
 }
 
@@ -247,7 +250,8 @@ pub async fn create_suppression(
     .suppression_hash;
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, SuppressionRow>("INSERT INTO privacy_suppressions (id, scope_type, scope_value, suppression_hash, reason, expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *")
-        .bind(id).bind(req.scope_type).bind(req.scope_value).bind(hash).bind(req.reason).bind(req.expires_at).fetch_one(&state.db).await?;
+        .bind(id).bind(req.scope_type).bind(req.scope_value).bind(hash).bind(req.reason).bind(req.expires_at).fetch_one(&state.db).await
+        .map_err(|e| map_insert_error(e, "suppression already exists"))?;
     Ok(Json(row.into()))
 }
 
