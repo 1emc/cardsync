@@ -15,6 +15,8 @@ pub enum ApiError {
     NotFound,
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
@@ -39,6 +41,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_string(), None),
             // Validation messages are safe to surface and help admins debug bad requests.
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, msg, None),
             // Internal errors stay generic so we never leak SQL or upstream details.
             Self::Sqlx(_) | Self::Anyhow(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -55,3 +58,32 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Translates constraint violations from an INSERT into client errors with a
+/// fixed, caller-supplied message: unique violations become `409 Conflict`,
+/// foreign-key violations (e.g. an unknown tenant ID) become `404 Not Found`.
+/// Everything else stays a generic `500`, so no SQL details are leaked.
+pub fn map_insert_error(err: sqlx::Error, conflict_message: &str) -> ApiError {
+    match err.as_database_error() {
+        Some(db) if db.is_unique_violation() => ApiError::Conflict(conflict_message.to_string()),
+        Some(db) if db.is_foreign_key_violation() => ApiError::NotFound,
+        _ => ApiError::Sqlx(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_maps_to_409_with_message() {
+        let response = ApiError::Conflict("username already exists".into()).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn non_database_errors_stay_internal() {
+        let err = map_insert_error(sqlx::Error::RowNotFound, "irrelevant");
+        assert!(matches!(err, ApiError::Sqlx(_)));
+    }
+}
