@@ -52,11 +52,11 @@ async fn main() -> anyhow::Result<()> {
         // Peer addresses are needed for per-client rate limiting.
         app::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
-        .await;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await;
     if let Some(handle) = scheduler {
         // The sender is gone (or has sent `true`) at this point, so the
         // scheduler is already stopping.
