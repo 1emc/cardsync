@@ -409,6 +409,24 @@ Falls die Firewall `ufw` aktiv ist, die Ports freigeben:
 sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
 ```
 
+galcard sieht hinter Caddy jede Anfrage von der Adresse des Caddy-Containers. Damit
+Rate Limits und die Sperre nach falschen Passwörtern pro Client gelten (und nicht ein
+falsches Passwort alle Nutzer sperrt), die echte Client-IP aus `X-Forwarded-For`
+übernehmen:
+
+```bash
+grep -q '^TRUST_FORWARDED_FOR=' .env \
+  && sed -i 's|^TRUST_FORWARDED_FOR=.*|TRUST_FORWARDED_FOR=true|' .env \
+  || echo 'TRUST_FORWARDED_FOR=true' >> .env
+```
+
+Das ist hier sicher, weil die API (Port 3000) nur auf `127.0.0.1` lauscht und damit
+von außen ausschließlich über Caddy erreichbar ist; Caddy ersetzt einen vom Client
+mitgeschickten `X-Forwarded-For`-Header durch die echte Adresse. galcard wertet den
+Header außerdem nur aus, wenn die Verbindung von einer privaten oder Loopback-Adresse
+kommt. **Ohne vorgeschalteten Proxy `TRUST_FORWARDED_FOR` nicht setzen**, sonst
+könnten Clients ihre Adresse fälschen.
+
 HTTPS-Proxy zusätzlich starten:
 
 ```bash
@@ -582,6 +600,11 @@ Alle Secrets kommen aus Umgebungsvariablen:
 | `BIND_ADDR` | nein | Listen-Adresse, Standard `127.0.0.1:3000` |
 | `PUBLIC_BASE_URL` | nein | Öffentliche Basis-URL, Standard `http://localhost:3000` |
 | `RUST_LOG` | nein | Log-Level, z. B. `info` |
+| `TRUST_FORWARDED_FOR` | hinter Proxy | `true`: Client-IP aus `X-Forwarded-For` lesen (nur von Proxys mit privater/Loopback-Adresse), Standard `false` |
+| `RATE_LIMIT_PER_SECOND` | nein | Dauerhafte Anfragen pro Sekunde und Client-IP, Standard `20` |
+| `RATE_LIMIT_BURST` | nein | Anfragen, die eine Client-IP auf einmal senden darf, Standard `100` |
+| `AUTH_FAILURE_LIMIT` | nein | Fehlgeschlagene Anmeldungen pro Client-IP bis zur Sperre, Standard `10` |
+| `AUTH_FAILURE_WINDOW_SECS` | nein | Zeitfenster und Sperrdauer für fehlgeschlagene Anmeldungen in Sekunden, Standard `900` |
 
 Siehe `.env.example`. Dort stehen nur Entwicklungsplatzhalter, keine echten Secrets.
 Die Anleitung in [A3](#a3-konfiguration-mit-sicheren-zufalls-secrets-anlegen) erzeugt
@@ -726,10 +749,29 @@ siehe [A7](#a7-https-mit-eigener-domain-für-iphone-und-ipad)). Allgemein empfoh
 - Forwarded Headers.
 - kleine Request Body Limits.
 - nur notwendige Ports öffnen.
-- Rate Limiting pro Client-IP. Der eingebaute Limiter ist ein einfaches globales
-  Sicherheitsnetz (Requests pro Sekunde über alle Clients) und schützt nicht
-  gezielt vor Brute-Force auf einzelne CardDAV-Konten. Ein Per-IP-Limit am
-  Reverse Proxy ergänzt dies.
+- Weiterreichen der Client-IP in `X-Forwarded-For` (bei galcard dann
+  `TRUST_FORWARDED_FOR=true` setzen, siehe [Rate Limiting](#rate-limiting)).
+
+### Rate Limiting
+
+galcard begrenzt Anfragen **pro Client-IP** (Token Bucket, Standard: 100 Anfragen
+auf einmal, danach 20 pro Sekunde; IPv6 pro /64-Netz). Zusätzlich zählt galcard
+fehlgeschlagene Anmeldungen (falsches CardDAV-Passwort oder falsches Admin-Token,
+also `401` trotz mitgeschickter Zugangsdaten): Nach 10 Fehlversuchen innerhalb von
+15 Minuten ist die IP bis zum Ende dieses Zeitfensters gesperrt. Die normale
+`401`-Aufforderung ohne Zugangsdaten, mit der jeder CardDAV-Client beginnt, zählt
+nicht. Abgelehnte Anfragen erhalten `429 Too Many Requests` mit `Retry-After`;
+`/health` ist ausgenommen. Werte siehe [Konfiguration](#konfiguration).
+
+Ohne `TRUST_FORWARDED_FOR=true` gilt die Adresse der TCP-Verbindung. Hinter einem
+Reverse Proxy wäre das für alle Clients die Proxy-Adresse, also ein gemeinsames
+Limit und eine gemeinsame Sperre. Mit `TRUST_FORWARDED_FOR=true` nutzt galcard den
+letzten Eintrag in `X-Forwarded-For` (den der Proxy selbst anhängt), aber nur, wenn
+die Verbindung von einer Loopback- oder privaten Adresse kommt.
+
+Hinweis: Viele Geräte hinter einem gemeinsamen Firmen-NAT teilen sich eine IP und
+damit Limit und Sperre. Bei Bedarf `RATE_LIMIT_*` bzw. `AUTH_FAILURE_LIMIT` erhöhen.
+Die Logs enthalten bei einer Sperre keine IP-Adresse.
 
 ## Datenschutzgrenzen
 

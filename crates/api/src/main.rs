@@ -27,13 +27,17 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: Arc::new(config),
         graph: graph::client::GraphClient::new()?,
-        rate_limiter: Arc::new(RateLimiter::new()),
+        rate_limiter: Arc::new(RateLimiter::from_env()?),
     };
     tracing::info!(%addr, "starting galcard api");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app::router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        // Peer addresses are needed for per-client rate limiting.
+        app::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
