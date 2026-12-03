@@ -42,6 +42,7 @@ dependencies = [
  "chrono",
  "domain",
  "dotenvy",
+ "futures-util",
  "graph",
  "hex",
  "hmac",
@@ -2335,6 +2336,7 @@ dependencies = [
  "domain",
  "hex",
  "sha2",
+ "uuid",
 ]
 
 [[package]]

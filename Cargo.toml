@@ -30,6 +30,7 @@ axum = { version = "0.7", features = ["macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 http = "1"
