@@ -59,6 +59,7 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Der Graph Request nutzt `$select` und beschränkt sich auf die im MVP benötigten Felder.
 - Mobilnummern können gespeichert werden, werden im MVP aber standardmäßig nicht in vCards ausgegeben.
 - Suppressed und gelöschte Kontakte werden nicht über CardDAV ausgeliefert.
+- Gastkonten (B2B, `userType` = `Guest`) und deaktivierte Konten werden nicht synchronisiert. Bereits übernommene Gäste werden beim nächsten Sync automatisch als gelöscht markiert und nicht mehr ausgeliefert.
 - Logs dürfen keine Namen, E-Mail-Adressen, Telefonnummern, Tokens, Authorization Header, Graph Response Bodies oder vCards enthalten.
 - Suppression speichert nur HMAC-SHA256 mit serverseitigem Secret/Pepper. Das ist Pseudonymisierung, keine vollständige Anonymisierung.
 
@@ -403,6 +404,10 @@ fi
 ```
 
 Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users"}`.
+`synced` zählt nur aktivierte Konten des Tenants. **Gastkonten (B2B-Gäste, `userType` = `Guest`)
+werden nicht synchronisiert**; bereits früher übernommene Gäste werden beim nächsten Sync als
+gelöscht markiert und verschwinden aus dem Adressbuch.
+
 Bei einem Fehler steht der Grund im Feld `error`. Probleme bei Microsoft meldet galcard mit
 HTTP `502` und einem konkreten Hinweis, z. B.:
 
