@@ -1,5 +1,6 @@
+use crate::error::{classify_graph_status, GraphError};
 use crate::models::GraphUsersResponse;
-use anyhow::{anyhow, bail, Context};
+use anyhow::{bail, Context};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use url::Url;
@@ -26,7 +27,7 @@ impl GraphClient {
     pub async fn users_full_sync(
         &self,
         access_token: &str,
-    ) -> anyhow::Result<Vec<crate::models::GraphUser>> {
+    ) -> Result<Vec<crate::models::GraphUser>, GraphError> {
         // Privacy: Photos are intentionally not synced in the MVP.
         let mut url = "https://graph.microsoft.com/v1.0/users".to_string();
         let mut users = Vec::new();
@@ -41,13 +42,10 @@ impl GraphClient {
                 .bearer_auth(access_token)
                 .send()
                 .await
-                .context("graph users request failed")?;
+                .map_err(|_| GraphError::Unavailable)?;
             if res.status() == StatusCode::TOO_MANY_REQUESTS || res.status().is_server_error() {
                 if attempts >= 3 {
-                    return Err(anyhow!(
-                        "graph retry limit exceeded with status {}",
-                        res.status()
-                    ));
+                    return Err(classify_graph_status(res.status()));
                 }
                 let wait = res
                     .headers()
@@ -60,10 +58,11 @@ impl GraphClient {
                 continue;
             }
             if !res.status().is_success() {
-                return Err(anyhow!("graph users returned {}", res.status()));
+                return Err(classify_graph_status(res.status()));
             }
             attempts = 0;
-            let page: GraphUsersResponse = res.json().await?;
+            let page: GraphUsersResponse =
+                res.json().await.context("invalid graph users response")?;
             users.extend(page.value.into_iter().filter(|u| u.is_syncable()));
             if let Some(next) = page.next_link {
                 validate_graph_next_link(&next)?;

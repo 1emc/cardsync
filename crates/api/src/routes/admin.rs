@@ -315,11 +315,11 @@ pub async fn sync_tenant(
     let token = graph::auth::acquire_token(state.graph.http(), creds)
         .await
         .map_err(|e| {
-            tracing::warn!(tenant_id=%tenant_id, error_code="graph_token_failed");
+            tracing::warn!(tenant_id=%tenant_id, error_code=e.log_code(), aadsts=?e.aadsts_code(), "graph token request failed");
             e
         })?;
     let users = state.graph.users_full_sync(&token).await.map_err(|e| {
-        tracing::warn!(tenant_id=%tenant_id, error_code="graph_sync_failed");
+        tracing::warn!(tenant_id=%tenant_id, error_code=e.log_code(), "graph users sync failed");
         e
     })?;
     let sync_started_at: (DateTime<Utc>,) =

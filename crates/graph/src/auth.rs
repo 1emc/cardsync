@@ -1,4 +1,5 @@
-use anyhow::{anyhow, Context};
+use crate::error::{classify_token_error, GraphError};
+use anyhow::Context;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -17,7 +18,7 @@ struct TokenResponse {
 pub async fn acquire_token(
     client: &Client,
     creds: ClientCredentials<'_>,
-) -> anyhow::Result<String> {
+) -> Result<String, GraphError> {
     let url = format!(
         "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
         creds.tenant_id
@@ -33,9 +34,17 @@ pub async fn acquire_token(
         .form(&params)
         .send()
         .await
-        .context("token request failed")?;
-    if !res.status().is_success() {
-        return Err(anyhow!("token endpoint returned {}", res.status()));
+        .map_err(|_| GraphError::Unavailable)?;
+    let status = res.status();
+    if !status.is_success() {
+        // Only the AADSTS code is read from the body; the description is never
+        // logged or returned because it may echo tenant or app identifiers.
+        let body = res.bytes().await.unwrap_or_default();
+        return Err(classify_token_error(status, &body));
     }
-    Ok(res.json::<TokenResponse>().await?.access_token)
+    Ok(res
+        .json::<TokenResponse>()
+        .await
+        .context("invalid token response")?
+        .access_token)
 }
