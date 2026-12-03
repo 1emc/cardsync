@@ -24,10 +24,42 @@ pub const INTERNAL_ERROR_MESSAGE: &str =
 
 #[derive(Debug, Serialize)]
 pub struct SyncOutcome {
+    /// Users received from Microsoft and stored.
     pub synced: usize,
     pub suppressed: usize,
     pub source: &'static str,
+    /// Contacts that did not exist before.
+    pub created: usize,
+    /// Existing contacts with at least one changed field (new `ETag`).
+    pub changed: usize,
+    /// Contacts marked as deleted because Microsoft no longer returned them.
+    pub deleted: u64,
 }
+
+/// Upserts one contact. `updated_at` (and thereby the contact's `ETag` and
+/// the address book's ctag) only changes when a delivered field,
+/// `is_suppressed` or `is_deleted` actually changed, so `CardDAV` clients do not re-download an
+/// unchanged address book after every sync. `last_seen_at` is always bumped:
+/// it drives the deletion of contacts that disappeared at Microsoft.
+///
+/// Returns `(inserted, changed)`; in `DO UPDATE SET` the `contacts.*`
+/// columns refer to the row *before* the update.
+pub(crate) const UPSERT_CONTACT_SQL: &str = "\
+INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name, given_name, surname, email, user_principal_name, business_phone, mobile_phone, job_title, department, company_name, office_location, is_suppressed, is_deleted, last_seen_at) \
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,false,now()) \
+ON CONFLICT (tenant_id, source, source_object_id) DO UPDATE SET \
+display_name=EXCLUDED.display_name, given_name=EXCLUDED.given_name, surname=EXCLUDED.surname, email=EXCLUDED.email, user_principal_name=EXCLUDED.user_principal_name, business_phone=EXCLUDED.business_phone, mobile_phone=EXCLUDED.mobile_phone, job_title=EXCLUDED.job_title, department=EXCLUDED.department, company_name=EXCLUDED.company_name, office_location=EXCLUDED.office_location, is_suppressed=EXCLUDED.is_suppressed, is_deleted=false, \
+updated_at = CASE WHEN \
+(contacts.display_name, contacts.given_name, contacts.surname, contacts.email, contacts.user_principal_name, contacts.business_phone, contacts.mobile_phone, contacts.job_title, contacts.department, contacts.company_name, contacts.office_location, contacts.is_suppressed, contacts.is_deleted) \
+IS DISTINCT FROM \
+(EXCLUDED.display_name, EXCLUDED.given_name, EXCLUDED.surname, EXCLUDED.email, EXCLUDED.user_principal_name, EXCLUDED.business_phone, EXCLUDED.mobile_phone, EXCLUDED.job_title, EXCLUDED.department, EXCLUDED.company_name, EXCLUDED.office_location, EXCLUDED.is_suppressed, false) \
+THEN now() ELSE contacts.updated_at END, \
+last_seen_at=now() \
+RETURNING (xmax = 0) AS inserted, (updated_at = now()) AS changed";
+
+/// Marks contacts not seen in this run as deleted. Already deleted rows are
+/// left alone, so their `updated_at` stays stable as well.
+pub(crate) const MARK_DELETED_SQL: &str = "UPDATE contacts SET is_deleted=true, updated_at=now() WHERE tenant_id=$1 AND source=$2 AND is_deleted=false AND (last_seen_at IS NULL OR last_seen_at < $3)";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -180,7 +212,31 @@ pub async fn run_tenant_sync(state: &AppState, tenant_id: Uuid) -> Result<SyncOu
         return Err(SyncError::AlreadyRunning);
     };
 
+    let started = std::time::Instant::now();
     let result = fetch_and_store(state, &mut lock, tenant_id, creds).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &result {
+        Ok(o) => tracing::info!(
+            tenant_id=%tenant_id,
+            source = o.source,
+            result = "success",
+            duration_ms,
+            count_contacts_synced = o.synced,
+            count_contacts_suppressed = o.suppressed,
+            count_contacts_created = o.created,
+            count_contacts_changed = o.changed,
+            count_contacts_deleted = o.deleted,
+            "graph sync finished"
+        ),
+        Err(err) => tracing::warn!(
+            tenant_id=%tenant_id,
+            source = SOURCE_GRAPH_USERS,
+            result = "failure",
+            duration_ms,
+            error_code = err.log_code(),
+            "graph sync finished"
+        ),
+    }
     if let Err(err) = &result {
         log_failure(tenant_id, err);
         if let Some(message) = err.recorded_message() {
@@ -224,12 +280,6 @@ async fn fetch_and_store(
     )
     .await?;
     tx.commit().await?;
-    tracing::info!(
-        tenant_id=%tenant_id,
-        count_contacts_synced = outcome.synced,
-        count_contacts_suppressed = outcome.suppressed,
-        "graph sync finished"
-    );
     Ok(outcome)
 }
 
@@ -246,6 +296,8 @@ async fn store_users(
 
     let mut synced = 0usize;
     let mut suppressed = 0usize;
+    let mut created = 0usize;
+    let mut changed = 0usize;
     for u in users {
         let email = u.mail.as_deref().or(u.user_principal_name.as_deref());
         let is_sup = if let Some(e) = email {
@@ -258,16 +310,39 @@ async fn store_users(
         }
         let id = Uuid::new_v4();
         let business_phone = u.business_phones.first().cloned();
-        sqlx::query("INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name, given_name, surname, email, user_principal_name, business_phone, mobile_phone, job_title, department, company_name, office_location, is_suppressed, is_deleted, last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,false,now()) ON CONFLICT (tenant_id, source, source_object_id) DO UPDATE SET display_name=EXCLUDED.display_name, given_name=EXCLUDED.given_name, surname=EXCLUDED.surname, email=EXCLUDED.email, user_principal_name=EXCLUDED.user_principal_name, business_phone=EXCLUDED.business_phone, mobile_phone=EXCLUDED.mobile_phone, job_title=EXCLUDED.job_title, department=EXCLUDED.department, company_name=EXCLUDED.company_name, office_location=EXCLUDED.office_location, is_suppressed=EXCLUDED.is_suppressed, is_deleted=false, updated_at=now(), last_seen_at=now()")
-            .bind(id).bind(tenant_id).bind(SOURCE_GRAPH_USERS).bind(u.id).bind(u.display_name).bind(u.given_name).bind(u.surname).bind(u.mail).bind(u.user_principal_name).bind(business_phone).bind(u.mobile_phone).bind(u.job_title).bind(u.department).bind(u.company_name).bind(u.office_location).bind(is_sup).execute(&mut **tx).await?;
+        let (inserted, row_changed): (bool, bool) = sqlx::query_as(UPSERT_CONTACT_SQL)
+            .bind(id)
+            .bind(tenant_id)
+            .bind(SOURCE_GRAPH_USERS)
+            .bind(u.id)
+            .bind(u.display_name)
+            .bind(u.given_name)
+            .bind(u.surname)
+            .bind(u.mail)
+            .bind(u.user_principal_name)
+            .bind(business_phone)
+            .bind(u.mobile_phone)
+            .bind(u.job_title)
+            .bind(u.department)
+            .bind(u.company_name)
+            .bind(u.office_location)
+            .bind(is_sup)
+            .fetch_one(&mut **tx)
+            .await?;
         synced += 1;
+        if inserted {
+            created += 1;
+        } else if row_changed {
+            changed += 1;
+        }
     }
-    sqlx::query("UPDATE contacts SET is_deleted=true, updated_at=now() WHERE tenant_id=$1 AND source=$2 AND is_deleted=false AND (last_seen_at IS NULL OR last_seen_at < $3)")
+    let deleted = sqlx::query(MARK_DELETED_SQL)
         .bind(tenant_id)
         .bind(SOURCE_GRAPH_USERS)
         .bind(sync_started_at)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected();
     sqlx::query("INSERT INTO sync_state (tenant_id, source, last_success_at) VALUES ($1,$2,now()) ON CONFLICT (tenant_id, source) DO UPDATE SET last_success_at=now(), last_error_at=NULL, last_error_message=NULL")
         .bind(tenant_id)
         .bind(SOURCE_GRAPH_USERS)
@@ -277,6 +352,9 @@ async fn store_users(
         synced,
         suppressed,
         source: SOURCE_GRAPH_USERS,
+        created,
+        changed,
+        deleted,
     })
 }
 
@@ -372,6 +450,141 @@ pub async fn tenant_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the real upsert/delete SQL against a real database to check that
+    /// an unchanged sync keeps `updated_at` (the `ETag`) stable. Needs a throwaway
+    /// database: `GALCARD_TEST_DATABASE_URL=postgres://… cargo test -p api`.
+    /// Skipped when the variable is not set.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    async fn unchanged_contacts_keep_updated_at_across_runs() {
+        let Ok(url) = std::env::var("GALCARD_TEST_DATABASE_URL") else {
+            eprintln!("GALCARD_TEST_DATABASE_URL not set; skipping database test");
+            return;
+        };
+        let db = sqlx::PgPool::connect(&url)
+            .await
+            .unwrap_or_else(|e| panic!("connect: {e}"));
+        sqlx::migrate!("../../migrations")
+            .run(&db)
+            .await
+            .unwrap_or_else(|e| panic!("migrate: {e}"));
+        let tenant_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO tenants (id, slug, display_name) VALUES ($1, $2, 'Etag Test')")
+            .bind(tenant_id)
+            .bind(format!("etag-{}", tenant_id.simple()))
+            .execute(&db)
+            .await
+            .unwrap_or_else(|e| panic!("tenant: {e}"));
+
+        // One "sync run" = one transaction: upsert the given users, then mark
+        // the rest deleted. Users are (object id, job title, suppressed).
+        async fn run(
+            db: &sqlx::PgPool,
+            tenant_id: Uuid,
+            users: &[(&str, &str, bool)],
+        ) -> (Vec<(bool, bool)>, u64) {
+            let mut tx = db.begin().await.unwrap_or_else(|e| panic!("{e}"));
+            let (started,): (DateTime<Utc>,) = sqlx::query_as("SELECT now()")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            let mut results = Vec::new();
+            for (oid, job, sup) in users {
+                let r: (bool, bool) = sqlx::query_as(UPSERT_CONTACT_SQL)
+                    .bind(Uuid::new_v4())
+                    .bind(tenant_id)
+                    .bind(SOURCE_GRAPH_USERS)
+                    .bind(*oid)
+                    .bind(Some("Test User"))
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(Some("user@example.test"))
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(Some(*job))
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(*sup)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap_or_else(|e| panic!("upsert: {e}"));
+                results.push(r);
+            }
+            let deleted = sqlx::query(MARK_DELETED_SQL)
+                .bind(tenant_id)
+                .bind(SOURCE_GRAPH_USERS)
+                .bind(started)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+                .rows_affected();
+            tx.commit().await.unwrap_or_else(|e| panic!("{e}"));
+            (results, deleted)
+        }
+        async fn state(
+            db: &sqlx::PgPool,
+            tenant_id: Uuid,
+            oid: &str,
+        ) -> (DateTime<Utc>, DateTime<Utc>, bool) {
+            sqlx::query_as("SELECT updated_at, last_seen_at, is_deleted FROM contacts WHERE tenant_id=$1 AND source_object_id=$2")
+                .bind(tenant_id)
+                .bind(oid)
+                .fetch_one(db)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+        }
+
+        // Run 1: both new.
+        let (r, deleted) = run(&db, tenant_id, &[("a", "Dev", false), ("b", "Ops", false)]).await;
+        assert_eq!(r, vec![(true, true), (true, true)]);
+        assert_eq!(deleted, 0);
+        let (a1, a1_seen, _) = state(&db, tenant_id, "a").await;
+        let (b1, ..) = state(&db, tenant_id, "b").await;
+
+        // Run 2: identical data -> updated_at unchanged, last_seen_at bumped.
+        let (r, deleted) = run(&db, tenant_id, &[("a", "Dev", false), ("b", "Ops", false)]).await;
+        assert_eq!(r, vec![(false, false), (false, false)]);
+        assert_eq!(deleted, 0);
+        let (a2, a2_seen, _) = state(&db, tenant_id, "a").await;
+        assert_eq!(a2, a1, "unchanged contact must keep updated_at");
+        assert!(a2_seen > a1_seen, "last_seen_at must always move");
+        assert_eq!(state(&db, tenant_id, "b").await.0, b1);
+
+        // Run 3: a changes a field, b becomes suppressed -> both change.
+        let (r, _) = run(&db, tenant_id, &[("a", "Lead", false), ("b", "Ops", true)]).await;
+        assert_eq!(r, vec![(false, true), (false, true)]);
+        let (a3, ..) = state(&db, tenant_id, "a").await;
+        let (b3, ..) = state(&db, tenant_id, "b").await;
+        assert!(a3 > a2 && b3 > b1);
+
+        // Run 4: b disappears -> deleted once, a unchanged.
+        let (r, deleted) = run(&db, tenant_id, &[("a", "Lead", false)]).await;
+        assert_eq!(r, vec![(false, false)]);
+        assert_eq!(deleted, 1);
+        let (b4, _, b4_deleted) = state(&db, tenant_id, "b").await;
+        assert!(b4_deleted && b4 > b3);
+        assert_eq!(state(&db, tenant_id, "a").await.0, a3);
+
+        // Run 5: b still missing -> already deleted rows are not touched again.
+        let (_, deleted) = run(&db, tenant_id, &[("a", "Lead", false)]).await;
+        assert_eq!(deleted, 0);
+        assert_eq!(state(&db, tenant_id, "b").await.0, b4);
+
+        // Run 6: b comes back unchanged -> undeleted, which is a change.
+        let (r, _) = run(&db, tenant_id, &[("a", "Lead", false), ("b", "Ops", true)]).await;
+        assert_eq!(r, vec![(false, false), (false, true)]);
+        let (b6, _, b6_deleted) = state(&db, tenant_id, "b").await;
+        assert!(!b6_deleted && b6 > b4);
+
+        sqlx::query("DELETE FROM tenants WHERE id=$1")
+            .bind(tenant_id)
+            .execute(&db)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
 
     #[test]
     fn directory_link_must_match_configured_credentials() {

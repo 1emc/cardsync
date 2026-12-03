@@ -70,6 +70,7 @@ async fn rate_limit(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(crate::routes::health::health))
+        .route("/health/ready", get(crate::routes::health::ready))
         .route(
             "/admin/tenants",
             post(crate::routes::admin::create_tenant).get(crate::routes::admin::list_tenants),
@@ -81,6 +82,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/admin/tenants/:tenant_id/sync",
             post(crate::routes::admin::sync_tenant).get(crate::routes::admin::sync_status),
+        )
+        .route(
+            "/admin/tenants/:tenant_id/audit",
+            get(crate::routes::admin::list_audit),
+        )
+        .route(
+            "/admin/tenants/:tenant_id/carddav-users/:user_id",
+            axum::routing::patch(crate::routes::admin::update_carddav_user),
         )
         .route(
             "/admin/tenants/:tenant_id/carddav-users",
