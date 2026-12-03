@@ -24,7 +24,7 @@ iOS Kontakte App
 - read-only CardDAV
 - not production ready yet
 - kein Admin-Portal, kein Billing, kein LDAP, keine Kontaktfotos
-- Kompatibilität mit der iOS-Kontakte-App noch nicht auf echten Geräten verifiziert
+- CardDAV-Discovery (`/.well-known/carddav`, Principal, Address-Book-Home) und Sync sind implementiert und automatisiert getestet (nachgestellte iOS-Request-Folge, `vdirsyncer`); auf einem echten iPhone/iPad ist die Kompatibilität noch nicht verifiziert
 
 ## Architektur
 
@@ -48,7 +48,8 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist – manuell per Admin API
   oder regelmäßig im Hintergrund (`SYNC_INTERVAL_MINUTES`), mit Statusabfrage und gespeicherter Fehlerursache.
 - PostgreSQL-Migrationen für Tenants, Connections, Contacts, CardDAV Users, Sync State, Suppression und Audit Log.
-- Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT`, `GET`.
+- Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT` (`addressbook-multiget`, `addressbook-query`), `GET`/`HEAD`.
+- CardDAV-Discovery nach RFC 6764/6352: `/.well-known/carddav`, `current-user-principal`, `addressbook-home-set`, `CS:getctag`.
 - Blockierung von `PUT`, `DELETE`, `MKCOL`, `PROPPATCH`, `MOVE`, `COPY`, `LOCK`, `UNLOCK` mit `403 Forbidden`.
 - Privacy Suppression per HMAC-SHA256 statt Klartext-E-Mail-Speicherung.
 
@@ -59,6 +60,7 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Der Graph Request nutzt `$select` und beschränkt sich auf die im MVP benötigten Felder.
 - Mobilnummern können gespeichert werden, werden im MVP aber standardmäßig nicht in vCards ausgegeben.
 - Suppressed und gelöschte Kontakte werden nicht über CardDAV ausgeliefert.
+- Gastkonten (B2B, `userType` = `Guest`) und deaktivierte Konten werden nicht synchronisiert. Bereits übernommene Gäste werden beim nächsten Sync automatisch als gelöscht markiert und nicht mehr ausgeliefert.
 - Logs dürfen keine Namen, E-Mail-Adressen, Telefonnummern, Tokens, Authorization Header, Graph Response Bodies oder vCards enthalten.
 - Suppression speichert nur HMAC-SHA256 mit serverseitigem Secret/Pepper. Das ist Pseudonymisierung, keine vollständige Anonymisierung.
 
@@ -137,6 +139,41 @@ Der MVP nutzt Full Sync. Der Code und das Datenmodell enthalten bereits `sync_st
 - Server URL Beispiel: `https://carddav.example.com/carddav/demo/default/`.
 - Port: `443`.
 - SSL: aktivieren.
+
+### Wie ein CardDAV-Client das Adressbuch findet
+
+iOS (und andere Clients wie DAVx⁵ oder vdirsyncer) brauchen nur Server, Benutzername
+und Passwort. galcard stellt dafür folgende Ressourcen bereit (alle read-only):
+
+| URL | Ressource |
+|---|---|
+| `/.well-known/carddav` | `301`-Weiterleitung auf `/carddav/` (RFC 6764); `PROPFIND /` wird ebenfalls dorthin umgeleitet |
+| `/carddav/` | Einstieg; liefert `current-user-principal` des angemeldeten Zugangs |
+| `/carddav/_principals/<id>/` | Principal des Zugangs; liefert `addressbook-home-set` und `principal-URL` |
+| `/carddav/<tenant>/` | Address-Book-Home; listet bei `Depth: 1` das Adressbuch |
+| `/carddav/<tenant>/<adressbuch>/` | Adressbuch (`resourcetype` = `collection` + `addressbook`, `CS:getctag`, `supported-report-set`) |
+| `/carddav/<tenant>/<adressbuch>/<uuid>.vcf` | einzelne vCard (`getetag`, `GET`) |
+
+- `PROPFIND` beantwortet genau die angefragten Properties; unbekannte Properties
+  stehen mit `404 Not Found` im selben `207 Multi-Status`. `Depth: 0` und `1` werden
+  unterstützt, `Depth: infinity` wird mit `403` abgelehnt.
+- `CS:getctag` ändert sich, sobald ein ausgeliefertes Kontakt-Objekt hinzukommt, sich
+  ändert oder wegfällt (gelöscht oder unterdrückt). Ein Client lädt dann per
+  `PROPFIND Depth: 1` die ETags und per `REPORT addressbook-multiget` nur die
+  geänderten vCards.
+- `REPORT addressbook-query` liefert immer alle Kontakte des Adressbuchs; Filter und
+  `limit` werden ignoriert. `sync-collection`/`sync-token` ist nicht implementiert und
+  wird daher auch nicht angeboten.
+- Die vCards werden derzeit als vCard 4.0 ausgeliefert.
+
+**Benutzername in mehreren Mandanten:** CardDAV-Benutzernamen sind nur pro Tenant
+eindeutig. Bei der automatischen Erkennung (nur Server, Benutzer, Passwort) sucht galcard
+den Benutzernamen über alle Tenants. Ist derselbe Benutzername in mehr als einem Tenant
+aktiv, antwortet galcard dort mit `401`, ohne zu verraten, welche Tenants es gibt. In
+diesem Fall muss im Client die vollständige Account-URL
+`https://<host>/carddav/<tenant>/<adressbuch>/` eingetragen werden (iOS: **Erweiterte
+Einstellungen → Account-URL**); ab dort funktioniert die Erkennung wieder normal.
+Am einfachsten vermeidest du das mit eindeutigen Benutzernamen.
 
 Beispielwerte für eine spätere MDM-Verteilung:
 
@@ -368,8 +405,12 @@ fi
 ```
 
 Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users", "created": 42, "changed": 0, "deleted": 0}`.
-`created`/`changed`/`deleted` zählen neue, geänderte und als gelöscht markierte Kontakte. Unveränderte
-Kontakte behalten ihr ETag, sodass iPhones nach einem Sync nur Änderungen neu laden.
+`synced` zählt nur aktivierte Konten des Tenants. `created`/`changed`/`deleted` zählen neue,
+geänderte und als gelöscht markierte Kontakte. Unveränderte Kontakte behalten ihr ETag, sodass
+iPhones nach einem Sync nur Änderungen neu laden. **Gastkonten (B2B-Gäste, `userType` = `Guest`)
+werden nicht synchronisiert**; bereits früher übernommene Gäste werden beim nächsten Sync als
+gelöscht markiert und verschwinden aus dem Adressbuch.
+
 Bei einem Fehler steht der Grund im Feld `error`. Probleme bei Microsoft meldet galcard mit
 HTTP `502` und einem konkreten Hinweis, z. B.:
 
@@ -506,11 +547,25 @@ hinzufügen → Andere → CardDAV-Account hinzufügen** (bei älteren iOS-Versi
 | Passwort | das Passwort aus A5 |
 | Beschreibung | z. B. `Firmenadressbuch` |
 
-Klappt die automatische Erkennung nicht, unter **Erweiterte Einstellungen** die
-Account-URL `https://carddav.example.com/carddav/demo/default/` eintragen.
+iOS findet das Adressbuch automatisch über `/.well-known/carddav` (siehe
+[Wie ein CardDAV-Client das Adressbuch findet](#wie-ein-carddav-client-das-adressbuch-findet)).
+Nach dem Sichern erscheint unter **Kontakte → Listen** ein Adressbuch mit dem Namen des
+Tenants (z. B. `Demo GmbH`); es ist schreibgeschützt.
 
-> Hinweis: galcard ist ein MVP. Die Kompatibilität mit der iOS-Kontakte-App ist
-> noch nicht auf echten Geräten verifiziert (siehe [Status](#status)).
+Klappt die automatische Erkennung nicht – oder gibt es denselben Benutzernamen in
+mehreren Tenants –, unter **Erweiterte Einstellungen** die Account-URL
+`https://carddav.example.com/carddav/demo/default/` eintragen.
+
+Optional vorab prüfen, ob die Erkennung funktioniert (ersetze Domain, Benutzer und
+Passwort); die Ausgabe enthält `<D:current-user-principal>`:
+
+```bash
+curl -sS -L -X PROPFIND -H "Depth: 0" -u "iphone:PASSWORT" https://carddav.example.com/.well-known/carddav; echo
+```
+
+> Hinweis: galcard ist ein MVP. Discovery und Sync sind automatisiert gegen die
+> nachgestellte Request-Folge der iOS-Kontakte-App und gegen `vdirsyncer` getestet,
+> aber noch nicht auf einem echten iPhone/iPad verifiziert (siehe [Status](#status)).
 
 #### Betrieb: Logs, Update, Backup, Deinstallation
 
@@ -575,7 +630,7 @@ sudo docker compose --profile api --profile https down -v
 | `ADMIN_API_TOKEN fehlt in .env` | Schritt A3 im Verzeichnis `~/cardsync` ausführen. |
 | `curl: (7) Failed to connect to localhost port 3000` | Dienst startet noch oder ist abgestürzt: `sudo docker compose --profile api logs api` |
 | `401 Unauthorized` bei Admin-Befehlen | Block mit `ADMIN_TOKEN` aus A5 im aktuellen Terminal erneut ausführen. |
-| `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). |
+| `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). Gibt es den Benutzernamen in mehreren Tenants, schlägt nur die automatische Erkennung fehl: vollständige Account-URL eintragen (siehe [A8](#a8-adressbuch-auf-dem-iphone-einrichten)). |
 | `TENANT_ID: zuerst den Tenant-Block ausführen` | Den Tenant-Block aus A5 im selben Terminal ausführen. Shell-Variablen gehen in einem neuen Terminal verloren. |
 | Sync meldet `Microsoft Graph credentials are not configured` | In `.env` fehlt mindestens einer der drei `MICROSOFT_*`-Werte. Ergänzen und `sudo docker compose --profile api up -d` ausführen. |
 | Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
@@ -843,20 +898,58 @@ curl -u ios-demo:generated-password \
   http://localhost:3000/carddav/demo/default/{contact_id}.vcf
 ```
 
+### Discovery
+
+```bash
+curl -L -X PROPFIND -u ios-demo:generated-password \
+  -H "Depth: 0" \
+  --data '<propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>' \
+  http://localhost:3000/.well-known/carddav
+```
+
 ### PROPFIND
 
 ```bash
 curl -X PROPFIND -u ios-demo:generated-password \
   -H "Depth: 1" \
+  --data '<propfind xmlns="DAV:" xmlns:CS="http://calendarserver.org/ns/"><prop><resourcetype/><getetag/><CS:getctag/></prop></propfind>' \
   http://localhost:3000/carddav/demo/default/
 ```
 
+Ohne Request-Body wird `allprop` angenommen.
+
 ### REPORT
+
+`addressbook-multiget` liefert genau die angefragten vCards (unbekannte Hrefs mit `404`):
 
 ```bash
 curl -X REPORT -u ios-demo:generated-password \
   -H "Content-Type: application/xml" \
+  --data '<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop><D:href>/carddav/demo/default/{contact_id}.vcf</D:href></C:addressbook-multiget>' \
   http://localhost:3000/carddav/demo/default/
+```
+
+`addressbook-query` liefert alle Kontakte (Filter werden ignoriert); ein `REPORT` ohne Body
+wird genauso behandelt:
+
+```bash
+curl -X REPORT -u ios-demo:generated-password \
+  -H "Content-Type: application/xml" \
+  --data '<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop></C:addressbook-query>' \
+  http://localhost:3000/carddav/demo/default/
+```
+
+### Ende-zu-Ende-Test
+
+Der Test `ios_discovery_and_sync_flow` spielt die Request-Folge der iOS-Kontakte-App
+gegen eine echte PostgreSQL-Datenbank nach (Discovery, Principal, Home, `getctag`,
+ETags, `addressbook-multiget`) und prüft Änderungserkennung, Mandantentrennung und
+Read-only. Ohne `GALCARD_TEST_DATABASE_URL` wird er übersprungen. Nur gegen eine
+Wegwerf-Datenbank ausführen:
+
+```bash
+GALCARD_TEST_DATABASE_URL=postgres://galcard:galcard@127.0.0.1:5432/galcard \
+  cargo test -p api ios_discovery_and_sync_flow
 ```
 
 ## Infrastruktur

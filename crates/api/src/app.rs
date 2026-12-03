@@ -117,6 +117,24 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(crate::routes::admin::delete_suppression),
         )
         .route(
+            "/.well-known/carddav",
+            axum::routing::any(crate::routes::carddav::well_known),
+        )
+        .route("/", axum::routing::any(crate::routes::carddav::host_root))
+        .route(
+            "/carddav",
+            axum::routing::any(crate::routes::carddav::root_no_slash),
+        )
+        .route(
+            "/carddav/",
+            axum::routing::any(crate::routes::carddav::root),
+        )
+        .route(
+            "/carddav/:tenant_slug/",
+            axum::routing::any(crate::routes::carddav::home),
+        )
+        // Also serves principals at `/carddav/_principals/{carddav_user_id}/`.
+        .route(
             "/carddav/:tenant_slug/:addressbook_slug/",
             axum::routing::any(crate::routes::carddav::collection),
         )
