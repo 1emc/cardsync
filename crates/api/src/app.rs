@@ -32,35 +32,35 @@ pub fn router(state: AppState) -> Router {
             post(crate::routes::admin::create_tenant).get(crate::routes::admin::list_tenants),
         )
         .route(
-            "/admin/tenants/:tenant_id",
+            "/admin/tenants/{tenant_id}",
             axum::routing::patch(crate::routes::admin::update_tenant),
         )
         .route(
-            "/admin/tenants/:tenant_id/sync",
+            "/admin/tenants/{tenant_id}/sync",
             post(crate::routes::admin::sync_tenant).get(crate::routes::admin::sync_status),
         )
         .route(
-            "/admin/tenants/:tenant_id/audit",
+            "/admin/tenants/{tenant_id}/audit",
             get(crate::routes::admin::list_audit),
         )
         .route(
-            "/admin/tenants/:tenant_id/carddav-users/:user_id",
+            "/admin/tenants/{tenant_id}/carddav-users/{user_id}",
             axum::routing::patch(crate::routes::admin::update_carddav_user),
         )
         .route(
-            "/admin/tenants/:tenant_id/carddav-users",
+            "/admin/tenants/{tenant_id}/carddav-users",
             post(crate::routes::admin::create_carddav_user),
         )
         .route(
-            "/admin/tenants/:tenant_id/carddav-users/:user_id/rotate-password",
+            "/admin/tenants/{tenant_id}/carddav-users/{user_id}/rotate-password",
             post(crate::routes::admin::rotate_carddav_password),
         )
         .route(
-            "/admin/tenants/:tenant_id/contacts",
+            "/admin/tenants/{tenant_id}/contacts",
             get(crate::routes::admin::list_contacts),
         )
         .route(
-            "/admin/tenants/:tenant_id/test-contacts",
+            "/admin/tenants/{tenant_id}/test-contacts",
             post(crate::routes::admin::create_test_contact),
         )
         .route(
@@ -69,7 +69,7 @@ pub fn router(state: AppState) -> Router {
                 .get(crate::routes::admin::list_suppressions),
         )
         .route(
-            "/admin/privacy/suppressions/:id",
+            "/admin/privacy/suppressions/{id}",
             axum::routing::delete(crate::routes::admin::delete_suppression),
         )
         .route(
@@ -86,16 +86,16 @@ pub fn router(state: AppState) -> Router {
             axum::routing::any(crate::routes::carddav::root),
         )
         .route(
-            "/carddav/:tenant_slug/",
+            "/carddav/{tenant_slug}/",
             axum::routing::any(crate::routes::carddav::home),
         )
         // Also serves principals at `/carddav/_principals/{carddav_user_id}/`.
         .route(
-            "/carddav/:tenant_slug/:addressbook_slug/",
+            "/carddav/{tenant_slug}/{addressbook_slug}/",
             axum::routing::any(crate::routes::carddav::collection),
         )
         .route(
-            "/carddav/:tenant_slug/:addressbook_slug/:contact",
+            "/carddav/{tenant_slug}/{addressbook_slug}/{contact}",
             axum::routing::any(crate::routes::carddav::contact),
         )
         .layer(DefaultBodyLimit::max(1024 * 1024))
