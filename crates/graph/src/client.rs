@@ -5,7 +5,7 @@ use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use url::Url;
 
-const SELECT: &str = "id,displayName,givenName,surname,mail,userPrincipalName,businessPhones,mobilePhone,jobTitle,department,companyName,officeLocation,accountEnabled";
+const SELECT: &str = "id,displayName,givenName,surname,mail,userPrincipalName,businessPhones,mobilePhone,jobTitle,department,companyName,officeLocation,accountEnabled,userType";
 
 #[derive(Clone)]
 pub struct GraphClient {
