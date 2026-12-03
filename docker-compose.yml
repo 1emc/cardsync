@@ -35,6 +35,15 @@ services:
       BIND_ADDR: 0.0.0.0:3000
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
       RUST_LOG: ${RUST_LOG:-info}
+      # Hinter Caddy (--profile https) in .env auf true setzen, damit Limits pro
+      # Client-IP gelten: Port 3000 ist nur lokal erreichbar, alle Anfragen von
+      # außen kommen über Caddy, das X-Forwarded-For selbst setzt. Ohne Proxy
+      # false lassen, sonst kann ein Client seine IP fälschen. Siehe README.
+      TRUST_FORWARDED_FOR: ${TRUST_FORWARDED_FOR:-false}
+      RATE_LIMIT_PER_SECOND: ${RATE_LIMIT_PER_SECOND:-}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-}
+      AUTH_FAILURE_LIMIT: ${AUTH_FAILURE_LIMIT:-}
+      AUTH_FAILURE_WINDOW_SECS: ${AUTH_FAILURE_WINDOW_SECS:-}
     healthcheck:
       # Readiness inkl. Datenbank. Das Image enthält kein curl, daher bash /dev/tcp.
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000 && printf 'GET /health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]

@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: Arc::new(config),
         graph: graph::client::GraphClient::new()?,
-        rate_limiter: Arc::new(RateLimiter::new()),
+        rate_limiter: Arc::new(RateLimiter::from_env()?),
     };
     tracing::info!(%addr, "starting galcard api");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -47,12 +47,16 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let served = axum::serve(listener, app::router(state))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
-        .await;
+    let served = axum::serve(
+        listener,
+        // Peer addresses are needed for per-client rate limiting.
+        app::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await;
     if let Some(handle) = scheduler {
         // The sender is gone (or has sent `true`) at this point, so the
         // scheduler is already stopping.
