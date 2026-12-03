@@ -304,6 +304,7 @@ async fn ios_discovery_and_sync_flow() {
         microsoft_tenant_id: None,
         microsoft_client_id: None,
         microsoft_client_secret: None,
+        sync_interval: None,
     };
     let state = AppState {
         db: db.clone(),
