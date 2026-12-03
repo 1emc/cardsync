@@ -75,8 +75,12 @@ pub fn router(state: AppState) -> Router {
             post(crate::routes::admin::create_tenant).get(crate::routes::admin::list_tenants),
         )
         .route(
+            "/admin/tenants/:tenant_id",
+            axum::routing::patch(crate::routes::admin::update_tenant),
+        )
+        .route(
             "/admin/tenants/:tenant_id/sync",
-            post(crate::routes::admin::sync_tenant),
+            post(crate::routes::admin::sync_tenant).get(crate::routes::admin::sync_status),
         )
         .route(
             "/admin/tenants/:tenant_id/carddav-users",

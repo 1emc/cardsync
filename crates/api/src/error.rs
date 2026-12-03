@@ -73,6 +73,24 @@ impl From<graph::error::GraphError> for ApiError {
     }
 }
 
+impl From<crate::sync::SyncError> for ApiError {
+    fn from(err: crate::sync::SyncError) -> Self {
+        use crate::sync::SyncError;
+        match err {
+            SyncError::TenantNotFound => Self::NotFound,
+            SyncError::NotConfigured => {
+                Self::BadRequest("Microsoft Graph credentials are not configured".into())
+            }
+            SyncError::AlreadyRunning => {
+                Self::Conflict("sync already running for this tenant".into())
+            }
+            SyncError::Graph(e) => e.into(),
+            SyncError::Db(e) => Self::Sqlx(e),
+            SyncError::Internal(e) => Self::Anyhow(e),
+        }
+    }
+}
+
 /// Translates constraint violations from an INSERT into client errors with a
 /// fixed, caller-supplied message: unique violations become `409 Conflict`,
 /// foreign-key violations (e.g. an unknown tenant ID) become `404 Not Found`.
@@ -116,6 +134,16 @@ mod tests {
             err.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn concurrent_sync_maps_to_409() {
+        let err: ApiError = crate::sync::SyncError::AlreadyRunning.into();
+        let ApiError::Conflict(msg) = &err else {
+            panic!("expected conflict, got {err:?}");
+        };
+        assert_eq!(msg, "sync already running for this tenant");
+        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
     }
 
     #[test]
