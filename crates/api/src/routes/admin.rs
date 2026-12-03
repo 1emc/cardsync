@@ -1,6 +1,7 @@
 use crate::{
     app::AppState,
     error::{map_insert_error, ApiError, ApiResult},
+    sync::{self, SyncOutcome},
 };
 use axum::{
     extract::{Path, State},
@@ -58,6 +59,65 @@ fn validate_slug(slug: &str, field: &str) -> ApiResult<()> {
     Ok(())
 }
 
+const MAX_DISPLAY_NAME_LEN: usize = 200;
+const MAX_MICROSOFT_TENANT_ID_LEN: usize = 253;
+
+fn validate_display_name(name: &str) -> ApiResult<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_DISPLAY_NAME_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "display_name must be 1-{MAX_DISPLAY_NAME_LEN} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "display_name must not contain control characters".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Accepts a Microsoft Entra tenant ID as GUID or as a verified domain
+/// (e.g. `contoso.onmicrosoft.com`). Empty means "not set". Returns the
+/// normalized (trimmed, lowercase) value.
+fn validate_microsoft_tenant_id(value: &str) -> ApiResult<Option<String>> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if is_guid(&value) || is_domain_name(&value) {
+        Ok(Some(value))
+    } else {
+        Err(ApiError::BadRequest(
+            "microsoft_tenant_id must be a GUID (e.g. 00000000-0000-0000-0000-000000000000) or a domain (e.g. contoso.onmicrosoft.com)".into(),
+        ))
+    }
+}
+
+fn is_guid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, len)| g.len() == len && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn is_domain_name(value: &str) -> bool {
+    let labels: Vec<&str> = value.split('.').collect();
+    value.len() <= MAX_MICROSOFT_TENANT_ID_LEN
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+        // The top-level domain is never purely numeric (rules out IP addresses).
+        && labels.last().is_some_and(|tld| !tld.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn validate_username(username: &str) -> ApiResult<()> {
     if username.is_empty() || username.len() > 128 {
         return Err(ApiError::BadRequest(
@@ -79,6 +139,28 @@ pub struct CreateTenant {
     slug: String,
     display_name: String,
     microsoft_tenant_id: Option<String>,
+}
+/// Partial update. For `microsoft_tenant_id`, an absent field keeps the value,
+/// `null` or `""` clears it (the tenant is then skipped by scheduled syncs).
+// `Option<Option<_>>` is the serde idiom for "absent vs. null vs. value".
+#[allow(clippy::option_option)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTenant {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    microsoft_tenant_id: Option<Option<String>>,
+}
+
+/// Distinguishes `"field": null` (`Some(None)`) from an absent field (`None`,
+/// via `#[serde(default)]`).
+#[allow(clippy::option_option)]
+fn present_or_null<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 #[derive(Deserialize)]
 pub struct CreateCarddavUser {
@@ -118,12 +200,6 @@ pub struct ContactList {
     active: Vec<Contact>,
     suppressed_count: i64,
 }
-#[derive(Serialize)]
-pub struct SyncResult {
-    synced: usize,
-    suppressed: usize,
-    source: &'static str,
-}
 
 pub async fn create_tenant(
     State(state): State<AppState>,
@@ -132,9 +208,13 @@ pub async fn create_tenant(
 ) -> ApiResult<Json<Tenant>> {
     require_admin(&headers, &state)?;
     validate_slug(&req.slug, "slug")?;
+    let microsoft_tenant_id = match req.microsoft_tenant_id.as_deref() {
+        Some(v) => validate_microsoft_tenant_id(v)?,
+        None => None,
+    };
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, TenantRow>("INSERT INTO tenants (id, slug, display_name, microsoft_tenant_id) VALUES ($1,$2,$3,$4) RETURNING *")
-        .bind(id).bind(req.slug).bind(req.display_name).bind(req.microsoft_tenant_id).fetch_one(&state.db).await
+        .bind(id).bind(req.slug).bind(req.display_name).bind(microsoft_tenant_id).fetch_one(&state.db).await
         .map_err(|e| map_insert_error(e, "tenant slug already exists"))?;
     Ok(Json(row.into()))
 }
@@ -148,6 +228,43 @@ pub async fn list_tenants(
         .fetch_all(&state.db)
         .await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+pub async fn update_tenant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<Uuid>,
+    Json(req): Json<UpdateTenant>,
+) -> ApiResult<Json<Tenant>> {
+    require_admin(&headers, &state)?;
+    if req.display_name.is_none() && req.microsoft_tenant_id.is_none() {
+        return Err(ApiError::BadRequest(
+            "nothing to update: set display_name and/or microsoft_tenant_id".into(),
+        ));
+    }
+    let display_name = req
+        .display_name
+        .as_deref()
+        .map(validate_display_name)
+        .transpose()?;
+    let (set_microsoft_tenant_id, microsoft_tenant_id) = match req.microsoft_tenant_id {
+        None => (false, None),
+        Some(None) => (true, None),
+        Some(Some(v)) => (true, validate_microsoft_tenant_id(&v)?),
+    };
+    let row = sqlx::query_as::<_, TenantRow>(
+        "UPDATE tenants SET display_name = COALESCE($2, display_name), \
+         microsoft_tenant_id = CASE WHEN $3 THEN $4 ELSE microsoft_tenant_id END, \
+         updated_at = now() WHERE id = $1 RETURNING *",
+    )
+    .bind(tenant_id)
+    .bind(display_name)
+    .bind(set_microsoft_tenant_id)
+    .bind(microsoft_tenant_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    Ok(Json(row.into()))
 }
 
 pub async fn create_carddav_user(
@@ -288,81 +405,33 @@ pub async fn sync_tenant(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(tenant_id): Path<Uuid>,
-) -> ApiResult<Json<SyncResult>> {
+) -> ApiResult<Json<SyncOutcome>> {
     require_admin(&headers, &state)?;
-    let creds = match (
-        &state.config.microsoft_tenant_id,
-        &state.config.microsoft_client_id,
-        &state.config.microsoft_client_secret,
-    ) {
-        (Some(t), Some(c), Some(s)) => graph::auth::ClientCredentials {
-            tenant_id: t.as_str(),
-            client_id: c.as_str(),
-            client_secret: s.expose_secret(),
-        },
-        _ => {
-            return Err(ApiError::BadRequest(
-                "Microsoft Graph credentials are not configured".into(),
-            ))
-        }
-    };
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
-        .bind(tenant_id.to_string())
-        .bind(graph::sync::SOURCE_GRAPH_USERS)
-        .execute(&mut *tx)
-        .await?;
-    let token = graph::auth::acquire_token(state.graph.http(), creds)
-        .await
-        .map_err(|e| {
-            tracing::warn!(tenant_id=%tenant_id, error_code=e.log_code(), aadsts=?e.aadsts_code(), "graph token request failed");
-            e
-        })?;
-    let users = state.graph.users_full_sync(&token).await.map_err(|e| {
-        tracing::warn!(tenant_id=%tenant_id, error_code=e.log_code(), "graph users sync failed");
-        e
-    })?;
-    let sync_started_at: (DateTime<Utc>,) =
-        sqlx::query_as("SELECT now()").fetch_one(&mut *tx).await?;
+    Ok(Json(sync::run_tenant_sync(&state, tenant_id).await?))
+}
 
-    let mut synced = 0usize;
-    let mut suppressed = 0usize;
-    for u in users {
-        let email = u.mail.as_deref().or(u.user_principal_name.as_deref());
-        let is_sup = if let Some(e) = email {
-            is_suppressed_in_tx(
-                &mut tx,
-                state.config.suppression_secret.expose_secret(),
-                tenant_id,
-                e,
-            )
-            .await?
-        } else {
-            false
-        };
-        if is_sup {
-            suppressed += 1;
-        }
-        let id = Uuid::new_v4();
-        let business_phone = u.business_phones.first().cloned();
-        sqlx::query("INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name, given_name, surname, email, user_principal_name, business_phone, mobile_phone, job_title, department, company_name, office_location, is_suppressed, is_deleted, last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,false,now()) ON CONFLICT (tenant_id, source, source_object_id) DO UPDATE SET display_name=EXCLUDED.display_name, given_name=EXCLUDED.given_name, surname=EXCLUDED.surname, email=EXCLUDED.email, user_principal_name=EXCLUDED.user_principal_name, business_phone=EXCLUDED.business_phone, mobile_phone=EXCLUDED.mobile_phone, job_title=EXCLUDED.job_title, department=EXCLUDED.department, company_name=EXCLUDED.company_name, office_location=EXCLUDED.office_location, is_suppressed=EXCLUDED.is_suppressed, is_deleted=false, updated_at=now(), last_seen_at=now()")
-            .bind(id).bind(tenant_id).bind(graph::sync::SOURCE_GRAPH_USERS).bind(u.id).bind(u.display_name).bind(u.given_name).bind(u.surname).bind(u.mail).bind(u.user_principal_name).bind(business_phone).bind(u.mobile_phone).bind(u.job_title).bind(u.department).bind(u.company_name).bind(u.office_location).bind(is_sup).execute(&mut *tx).await?;
-        synced += 1;
-    }
-    sqlx::query("UPDATE contacts SET is_deleted=true, updated_at=now() WHERE tenant_id=$1 AND source=$2 AND is_deleted=false AND (last_seen_at IS NULL OR last_seen_at < $3)")
+#[derive(Serialize)]
+pub struct SyncStatus {
+    tenant_id: Uuid,
+    sources: Vec<sync::SourceStatus>,
+}
+
+pub async fn sync_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<Uuid>,
+) -> ApiResult<Json<SyncStatus>> {
+    require_admin(&headers, &state)?;
+    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM tenants WHERE id=$1")
         .bind(tenant_id)
-        .bind(graph::sync::SOURCE_GRAPH_USERS)
-        .bind(sync_started_at.0)
-        .execute(&mut *tx)
+        .fetch_optional(&state.db)
         .await?;
-    sqlx::query("INSERT INTO sync_state (tenant_id, source, last_success_at) VALUES ($1,$2,now()) ON CONFLICT (tenant_id, source) DO UPDATE SET last_success_at=now(), last_error_at=NULL, last_error_message=NULL")
-        .bind(tenant_id).bind(graph::sync::SOURCE_GRAPH_USERS).execute(&mut *tx).await?;
-    tx.commit().await?;
-    tracing::info!(tenant_id=%tenant_id, count_contacts_synced=synced, count_contacts_suppressed=suppressed);
-    Ok(Json(SyncResult {
-        synced,
-        suppressed,
-        source: graph::sync::SOURCE_GRAPH_USERS,
+    if exists.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(SyncStatus {
+        tenant_id,
+        sources: sync::tenant_status(&state.db, tenant_id).await?,
     }))
 }
 
@@ -374,24 +443,6 @@ async fn is_suppressed(state: &AppState, tenant_id: Uuid, email: &str) -> ApiRes
     .map_err(anyhow::Error::from)?;
     let rows: Vec<(String,)> = sqlx::query_as("SELECT suppression_hash FROM privacy_suppressions WHERE suppression_hash=$1 AND (scope_type='global' OR (scope_type='tenant' AND scope_value=$2)) AND (expires_at IS NULL OR expires_at > now())")
         .bind(&candidate.suppression_hash).bind(tenant_id.to_string()).fetch_all(&state.db).await?;
-    Ok(rows
-        .iter()
-        .any(|r| privacy::constant_time_eq(&r.0, &candidate.suppression_hash)))
-}
-
-async fn is_suppressed_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    suppression_secret: &str,
-    tenant_id: Uuid,
-    email: &str,
-) -> ApiResult<bool> {
-    let candidate = privacy::SuppressionCandidate::from_email(suppression_secret, email)
-        .map_err(anyhow::Error::from)?;
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT suppression_hash FROM privacy_suppressions WHERE suppression_hash=$1 AND (scope_type='global' OR (scope_type='tenant' AND scope_value=$2)) AND (expires_at IS NULL OR expires_at > now())")
-        .bind(&candidate.suppression_hash)
-        .bind(tenant_id.to_string())
-        .fetch_all(&mut **tx)
-        .await?;
     Ok(rows
         .iter()
         .any(|r| privacy::constant_time_eq(&r.0, &candidate.suppression_hash)))
@@ -490,5 +541,77 @@ impl From<SuppressionRow> for PrivacySuppression {
             created_at: r.created_at,
             expires_at: r.expires_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microsoft_tenant_id_accepts_guid_and_domain() {
+        assert_eq!(
+            validate_microsoft_tenant_id(" 72F988BF-86F1-41AF-91AB-2D7CD011DB47 ")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("72f988bf-86f1-41af-91ab-2d7cd011db47")
+        );
+        assert_eq!(
+            validate_microsoft_tenant_id("Contoso.onmicrosoft.com")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("contoso.onmicrosoft.com")
+        );
+        assert!(matches!(validate_microsoft_tenant_id("  "), Ok(None)));
+    }
+
+    #[test]
+    fn microsoft_tenant_id_rejects_garbage() {
+        let too_long = format!("{}.com", "a".repeat(250));
+        for bad in [
+            "contoso",
+            "72f988bf-86f1-41af-91ab-2d7cd011db4",
+            "72f988bf-86f1-41af-91ab-2d7cd011db4g",
+            "contoso.onmicrosoft.com/oauth2",
+            "../common",
+            "-bad.example.com",
+            "bad-.example.com",
+            "a..b",
+            "10.0.0.1",
+            "con toso.com",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_microsoft_tenant_id(bad).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn display_name_is_trimmed_and_bounded() {
+        assert_eq!(
+            validate_display_name("  Acme ").ok().as_deref(),
+            Some("Acme")
+        );
+        assert!(validate_display_name("   ").is_err());
+        assert!(validate_display_name(&"x".repeat(MAX_DISPLAY_NAME_LEN + 1)).is_err());
+        assert!(validate_display_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn update_tenant_distinguishes_null_from_absent() {
+        let absent: UpdateTenant =
+            serde_json::from_str(r#"{"display_name":"A"}"#).unwrap_or_else(|e| panic!("{e}"));
+        assert!(absent.microsoft_tenant_id.is_none());
+        let null: UpdateTenant = serde_json::from_str(r#"{"microsoft_tenant_id":null}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(null.microsoft_tenant_id, Some(None));
+        let set: UpdateTenant = serde_json::from_str(r#"{"microsoft_tenant_id":"contoso.com"}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(set.microsoft_tenant_id, Some(Some("contoso.com".into())));
+        assert!(serde_json::from_str::<UpdateTenant>(r#"{"slug":"x"}"#).is_err());
     }
 }
