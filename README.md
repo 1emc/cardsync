@@ -39,10 +39,11 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 
 ## Features in Version 0.1
 
-- `GET /health` ohne Authentifizierung.
+- `GET /health` (Liveness) und `GET /health/ready` (Readiness inkl. Datenbank) ohne Authentifizierung.
 - Admin API mit statischem Bearer Token aus `ADMIN_API_TOKEN`.
 - Mandanten anlegen und auflisten.
-- CardDAV-User anlegen und Passwort rotieren; Klartextpasswort wird nur einmal zurückgegeben.
+- CardDAV-User anlegen, deaktivieren und Passwort rotieren; Klartextpasswort wird nur einmal zurückgegeben.
+- Audit-Log aller schreibenden Admin-Aktionen (ohne personenbezogene Daten), abrufbar pro Tenant.
 - Testkontakte anlegen.
 - Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist – manuell per Admin API
   oder regelmäßig im Hintergrund (`SYNC_INTERVAL_MINUTES`), mit Statusabfrage und gespeicherter Fehlerursache.
@@ -366,7 +367,9 @@ else
 fi
 ```
 
-Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users"}`.
+Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users", "created": 42, "changed": 0, "deleted": 0}`.
+`created`/`changed`/`deleted` zählen neue, geänderte und als gelöscht markierte Kontakte. Unveränderte
+Kontakte behalten ihr ETag, sodass iPhones nach einem Sync nur Änderungen neu laden.
 Bei einem Fehler steht der Grund im Feld `error`. Probleme bei Microsoft meldet galcard mit
 HTTP `502` und einem konkreten Hinweis, z. B.:
 
@@ -713,6 +716,52 @@ curl http://localhost:3000/admin/tenants/{tenant_id}/sync \
   -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
 ```
 
+### Audit-Log abfragen
+
+Jede schreibende Admin-Aktion wird im Audit-Log festgehalten: Tenant anlegen/ändern,
+CardDAV-User anlegen/deaktivieren/aktivieren, Passwort rotieren, Testkontakt anlegen,
+Suppression anlegen/löschen sowie Start und Ergebnis eines manuellen Syncs. Gespeichert
+werden Akteur (derzeit immer `api_key`/`admin-token`), Aktion, Tenant, Ziel-ID und
+wenige Zusatzangaben (z. B. geänderte Felder, Anzahl synchronisierter Kontakte,
+Fehlercode). **Namen, E-Mail-Adressen, Telefonnummern, Benutzernamen, Passwörter und
+Freitext-Begründungen werden nie gespeichert**, bei Suppressions nur der HMAC-Hash.
+
+```bash
+curl "http://localhost:3000/admin/tenants/{tenant_id}/audit?limit=50" \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
+```
+
+Neueste Einträge zuerst. `limit` ist optional (Standard `50`, höchstens `500`).
+Globale Suppressions gehören zu keinem Tenant und erscheinen deshalb nicht in
+dieser Liste (sie stehen mit leerer `tenant_id` in der Tabelle `audit_log`).
+Beispiel-Eintrag:
+
+```json
+{
+  "id": "…",
+  "tenant_id": "…",
+  "actor_type": "api_key",
+  "actor_id": "admin-token",
+  "action": "sync.success",
+  "target_type": "sync",
+  "target_id": "microsoft_graph_users",
+  "metadata": {"duration_ms": 1830, "synced": 42, "suppressed": 0, "created": 0, "changed": 2, "deleted": 1},
+  "created_at": "2026-01-01T08:00:02Z"
+}
+```
+
+### Health und Readiness
+
+```bash
+curl http://localhost:3000/health        # Liveness: Prozess läuft
+curl http://localhost:3000/health/ready  # Readiness: Datenbank antwortet (sonst 503)
+```
+
+`/health/ready` wartet höchstens 2 Sekunden auf die Datenbank und antwortet sonst mit
+`503` und `{"status":"unavailable"}`. Der Healthcheck des `api`-Containers in
+`docker-compose.yml` nutzt diesen Endpunkt; `sudo docker compose --profile api ps`
+zeigt dann `healthy`.
+
 ### Testkontakt anlegen
 
 ```bash
@@ -750,6 +799,17 @@ Antwort enthält das Passwort nur einmal:
   "username": "ios-demo",
   "password": "generated-password-show-once"
 }
+```
+
+### CardDAV User deaktivieren oder wieder aktivieren
+
+Ein deaktivierter User kann sich nicht mehr anmelden; das Passwort bleibt erhalten.
+
+```bash
+curl -X PATCH http://localhost:3000/admin/tenants/{tenant_id}/carddav-users/{user_id} \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars" \
+  -H "Content-Type: application/json" \
+  -d '{"is_active": false}'
 ```
 
 ### Suppression anlegen

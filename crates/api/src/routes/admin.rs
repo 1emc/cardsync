@@ -1,10 +1,11 @@
 use crate::{
     app::AppState,
+    audit::{self, action, Actor},
     error::{map_insert_error, ApiError, ApiResult},
     sync::{self, SyncOutcome},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     Json,
 };
@@ -12,6 +13,7 @@ use chrono::{DateTime, Utc};
 use domain::{Contact, PrivacySuppression, Tenant};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::Sha256;
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -213,9 +215,26 @@ pub async fn create_tenant(
         None => None,
     };
     let id = Uuid::new_v4();
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, TenantRow>("INSERT INTO tenants (id, slug, display_name, microsoft_tenant_id) VALUES ($1,$2,$3,$4) RETURNING *")
-        .bind(id).bind(req.slug).bind(req.display_name).bind(microsoft_tenant_id).fetch_one(&state.db).await
+        .bind(id).bind(req.slug).bind(req.display_name).bind(microsoft_tenant_id).fetch_one(&mut *tx).await
         .map_err(|e| map_insert_error(e, "tenant slug already exists"))?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(id),
+            action: action::TENANT_CREATE,
+            target_type: "tenant",
+            target_id: Some(id.to_string()),
+            metadata: json!({
+                "slug": row.slug,
+                "microsoft_tenant_id": row.microsoft_tenant_id,
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(row.into()))
 }
 
@@ -252,6 +271,20 @@ pub async fn update_tenant(
         Some(None) => (true, None),
         Some(Some(v)) => (true, validate_microsoft_tenant_id(&v)?),
     };
+    // Display names are organization names, but stay out of the audit log
+    // anyway: only which fields changed, plus the directory ID.
+    let changed_fields: Vec<&str> = [
+        display_name.as_ref().map(|_| "display_name"),
+        set_microsoft_tenant_id.then_some("microsoft_tenant_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut metadata = json!({ "changed_fields": changed_fields });
+    if set_microsoft_tenant_id {
+        metadata["microsoft_tenant_id"] = json!(microsoft_tenant_id);
+    }
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, TenantRow>(
         "UPDATE tenants SET display_name = COALESCE($2, display_name), \
          microsoft_tenant_id = CASE WHEN $3 THEN $4 ELSE microsoft_tenant_id END, \
@@ -261,9 +294,22 @@ pub async fn update_tenant(
     .bind(display_name)
     .bind(set_microsoft_tenant_id)
     .bind(microsoft_tenant_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(tenant_id),
+            action: action::TENANT_UPDATE,
+            target_type: "tenant",
+            target_id: Some(tenant_id.to_string()),
+            metadata,
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(row.into()))
 }
 
@@ -281,9 +327,24 @@ pub async fn create_carddav_user(
     let id = Uuid::new_v4();
     let addressbook = req.addressbook_slug.unwrap_or_else(|| "default".into());
     validate_slug(&addressbook, "addressbook_slug")?;
+    let mut tx = state.db.begin().await?;
     sqlx::query("INSERT INTO carddav_users (id, tenant_id, username, password_hash, addressbook_slug) VALUES ($1,$2,$3,$4,$5)")
-        .bind(id).bind(tenant_id).bind(&req.username).bind(hash).bind(addressbook).execute(&state.db).await
+        .bind(id).bind(tenant_id).bind(&req.username).bind(hash).bind(&addressbook).execute(&mut *tx).await
         .map_err(|e| map_insert_error(e, "username already exists for this tenant"))?;
+    // The username may be a person's name: only the user ID is recorded.
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(tenant_id),
+            action: action::CARDDAV_USER_CREATE,
+            target_type: "carddav_user",
+            target_id: Some(id.to_string()),
+            metadata: json!({ "addressbook_slug": addressbook }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(PasswordResponse {
         id,
         username: req.username,
@@ -300,12 +361,80 @@ pub async fn rotate_carddav_password(
     let password = carddav::auth::generate_app_password();
     let hash =
         carddav::auth::hash_password(&password).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let mut tx = state.db.begin().await?;
     let rec: (String,) = sqlx::query_as("UPDATE carddav_users SET password_hash=$1, updated_at=now() WHERE tenant_id=$2 AND id=$3 RETURNING username")
-        .bind(hash).bind(tenant_id).bind(user_id).fetch_optional(&state.db).await?.ok_or(ApiError::NotFound)?;
+        .bind(hash).bind(tenant_id).bind(user_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(tenant_id),
+            action: action::CARDDAV_USER_ROTATE_PASSWORD,
+            target_type: "carddav_user",
+            target_id: Some(user_id.to_string()),
+            metadata: json!({}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(PasswordResponse {
         id: user_id,
         username: rec.0,
         password,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCarddavUser {
+    is_active: bool,
+}
+
+#[derive(Serialize)]
+pub struct CarddavUserState {
+    id: Uuid,
+    is_active: bool,
+}
+
+/// Deactivates (`{"is_active": false}`) or reactivates a `CardDAV` user. A
+/// deactivated user can no longer log in; the password is kept.
+pub async fn update_carddav_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateCarddavUser>,
+) -> ApiResult<Json<CarddavUserState>> {
+    require_admin(&headers, &state)?;
+    let mut tx = state.db.begin().await?;
+    let (is_active,): (bool,) = sqlx::query_as(
+        "UPDATE carddav_users SET is_active=$1, updated_at=now() WHERE tenant_id=$2 AND id=$3 RETURNING is_active",
+    )
+    .bind(req.is_active)
+    .bind(tenant_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(tenant_id),
+            action: if is_active {
+                action::CARDDAV_USER_ACTIVATE
+            } else {
+                action::CARDDAV_USER_DEACTIVATE
+            },
+            target_type: "carddav_user",
+            target_id: Some(user_id.to_string()),
+            metadata: json!({}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(CarddavUserState {
+        id: user_id,
+        is_active,
     }))
 }
 
@@ -323,9 +452,24 @@ pub async fn create_test_contact(
         false
     };
     let id = Uuid::new_v4();
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, ContactRow>("INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name, given_name, surname, email, user_principal_name, business_phone, mobile_phone, job_title, department, company_name, office_location, is_suppressed, last_seen_at) VALUES ($1,$2,'test',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now()) RETURNING *")
-        .bind(id).bind(tenant_id).bind(id.to_string()).bind(req.display_name).bind(req.given_name).bind(req.surname).bind(req.email).bind(req.user_principal_name).bind(req.business_phone).bind(req.mobile_phone).bind(req.job_title).bind(req.department).bind(req.company_name).bind(req.office_location).bind(suppressed).fetch_one(&state.db).await
+        .bind(id).bind(tenant_id).bind(id.to_string()).bind(req.display_name).bind(req.given_name).bind(req.surname).bind(req.email).bind(req.user_principal_name).bind(req.business_phone).bind(req.mobile_phone).bind(req.job_title).bind(req.department).bind(req.company_name).bind(req.office_location).bind(suppressed).fetch_one(&mut *tx).await
         .map_err(|e| map_insert_error(e, "contact already exists"))?;
+    // Contact data is personal data: only the contact ID goes into the log.
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        audit::Entry {
+            tenant_id: Some(tenant_id),
+            action: action::TEST_CONTACT_CREATE,
+            target_type: "contact",
+            target_id: Some(id.to_string()),
+            metadata: json!({ "is_suppressed": suppressed }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(row.into()))
 }
 
@@ -366,9 +510,17 @@ pub async fn create_suppression(
     .map_err(anyhow::Error::from)?
     .suppression_hash;
     let id = Uuid::new_v4();
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, SuppressionRow>("INSERT INTO privacy_suppressions (id, scope_type, scope_value, suppression_hash, reason, expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *")
-        .bind(id).bind(req.scope_type).bind(req.scope_value).bind(hash).bind(req.reason).bind(req.expires_at).fetch_one(&state.db).await
+        .bind(id).bind(req.scope_type).bind(req.scope_value).bind(hash).bind(req.reason).bind(req.expires_at).fetch_one(&mut *tx).await
         .map_err(|e| map_insert_error(e, "suppression already exists"))?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        suppression_audit_entry(action::SUPPRESSION_CREATE, &row),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(row.into()))
 }
 
@@ -391,13 +543,21 @@ pub async fn delete_suppression(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_admin(&headers, &state)?;
-    let result = sqlx::query("DELETE FROM privacy_suppressions WHERE id=$1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    if result.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query_as::<_, SuppressionRow>(
+        "DELETE FROM privacy_suppressions WHERE id=$1 RETURNING *",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    audit::record(
+        &mut *tx,
+        Actor::AdminToken,
+        suppression_audit_entry(action::SUPPRESSION_DELETE, &row),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(serde_json::json!({"deleted": true})))
 }
 
@@ -407,7 +567,97 @@ pub async fn sync_tenant(
     Path(tenant_id): Path<Uuid>,
 ) -> ApiResult<Json<SyncOutcome>> {
     require_admin(&headers, &state)?;
-    Ok(Json(sync::run_tenant_sync(&state, tenant_id).await?))
+    ensure_tenant_exists(&state, tenant_id).await?;
+    let audit_entry = |action, metadata| audit::Entry {
+        tenant_id: Some(tenant_id),
+        action,
+        target_type: "sync",
+        target_id: Some(graph::sync::SOURCE_GRAPH_USERS.to_string()),
+        metadata,
+    };
+    audit::record(
+        &state.db,
+        Actor::AdminToken,
+        audit_entry(action::SYNC_START, json!({})),
+    )
+    .await?;
+    let started = std::time::Instant::now();
+    let result = sync::run_tenant_sync(&state, tenant_id).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let entry = match &result {
+        Ok(o) => audit_entry(
+            action::SYNC_SUCCESS,
+            json!({
+                "duration_ms": duration_ms,
+                "synced": o.synced,
+                "suppressed": o.suppressed,
+                "created": o.created,
+                "changed": o.changed,
+                "deleted": o.deleted,
+            }),
+        ),
+        Err(e) => audit_entry(
+            action::SYNC_FAILURE,
+            json!({ "duration_ms": duration_ms, "error_code": e.log_code() }),
+        ),
+    };
+    // The sync itself is done; a failing audit write must not hide its result.
+    if let Err(e) = audit::record(&state.db, Actor::AdminToken, entry).await {
+        tracing::error!(tenant_id=%tenant_id, error_code = "audit_write_failed", error = %e, "failed to write sync audit entry");
+    }
+    Ok(Json(result?))
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    limit: Option<i64>,
+}
+
+pub async fn list_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<Uuid>,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Json<Vec<audit::AuditRecord>>> {
+    require_admin(&headers, &state)?;
+    let limit = audit::list_limit(q.limit).map_err(ApiError::BadRequest)?;
+    ensure_tenant_exists(&state, tenant_id).await?;
+    Ok(Json(
+        audit::list_for_tenant(&state.db, tenant_id, limit).await?,
+    ))
+}
+
+async fn ensure_tenant_exists(state: &AppState, tenant_id: Uuid) -> ApiResult<()> {
+    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM tenants WHERE id=$1")
+        .bind(tenant_id)
+        .fetch_optional(&state.db)
+        .await?;
+    exists.map(|_| ()).ok_or(ApiError::NotFound)
+}
+
+/// Audit entry for a suppression: the HMAC hash, never the e-mail address,
+/// and never the free-text `reason` (it may name a person).
+fn suppression_audit_entry<'a>(action: &'a str, row: &SuppressionRow) -> audit::Entry<'a> {
+    let tenant_id = (row.scope_type == "tenant")
+        .then(|| {
+            row.scope_value
+                .as_deref()
+                .and_then(|v| Uuid::parse_str(v).ok())
+        })
+        .flatten();
+    audit::Entry {
+        tenant_id,
+        action,
+        target_type: "suppression",
+        target_id: Some(row.id.to_string()),
+        metadata: json!({
+            "scope_type": row.scope_type,
+            "scope_value": row.scope_value,
+            "suppression_hash": row.suppression_hash,
+            "has_reason": row.reason.is_some(),
+            "expires_at": row.expires_at,
+        }),
+    }
 }
 
 #[derive(Serialize)]
@@ -422,13 +672,7 @@ pub async fn sync_status(
     Path(tenant_id): Path<Uuid>,
 ) -> ApiResult<Json<SyncStatus>> {
     require_admin(&headers, &state)?;
-    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM tenants WHERE id=$1")
-        .bind(tenant_id)
-        .fetch_optional(&state.db)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError::NotFound);
-    }
+    ensure_tenant_exists(&state, tenant_id).await?;
     Ok(Json(SyncStatus {
         tenant_id,
         sources: sync::tenant_status(&state.db, tenant_id).await?,
