@@ -44,7 +44,8 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Mandanten anlegen und auflisten.
 - CardDAV-User anlegen und Passwort rotieren; Klartextpasswort wird nur einmal zurückgegeben.
 - Testkontakte anlegen.
-- Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist.
+- Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist – manuell per Admin API
+  oder regelmäßig im Hintergrund (`SYNC_INTERVAL_MINUTES`), mit Statusabfrage und gespeicherter Fehlerursache.
 - PostgreSQL-Migrationen für Tenants, Connections, Contacts, CardDAV Users, Sync State, Suppression und Audit Log.
 - Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT` (`addressbook-multiget`, `addressbook-query`), `GET`/`HEAD`.
 - CardDAV-Discovery nach RFC 6764/6352: `/.well-known/carddav`, `current-user-principal`, `addressbook-home-set`, `CS:getctag`.
@@ -264,6 +265,7 @@ SUPPRESSION_SECRET=$(openssl rand -hex 32)
 MICROSOFT_TENANT_ID=
 MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
+SYNC_INTERVAL_MINUTES=
 GALCARD_DOMAIN=
 RUST_LOG=info
 EOF
@@ -409,13 +411,82 @@ HTTP `502` und einem konkreten Hinweis, z. B.:
 | `the client secret is invalid` (AADSTS7000215) | Falscher Wert in `MICROSOFT_CLIENT_SECRET` – oft wurde die Secret-**ID** statt des Secret-**Werts** kopiert |
 | `the client secret has expired` (AADSTS7000222) | Neues Secret in der App Registration anlegen |
 | `the tenant was not found` (AADSTS90002/900023) | `MICROSOFT_TENANT_ID` prüfen |
+| `409` `this tenant is linked to a different Microsoft tenant …` | `microsoft_tenant_id` des Tenants passt nicht zu `MICROSOFT_TENANT_ID`; per `PATCH` korrigieren oder auf `null` setzen |
 | `not a valid application ID` / `application was not found` | `MICROSOFT_CLIENT_ID` prüfen |
 | `Microsoft Graph denied access` | Application Permission `User.Read.All` und Admin Consent fehlen |
 | `blocked by a Conditional Access policy` | Eine Richtlinie im Tenant blockiert die App |
 | `throttling requests` / `unreachable or unavailable` | Später erneut versuchen |
 
-> Die Synchronisation läuft im MVP nur, wenn du diesen Befehl aufrufst. Für einen
-> regelmäßigen Abgleich kannst du ihn z. B. per `cron` ausführen.
+Läuft für denselben Tenant gerade schon ein Sync (z. B. der automatische), antwortet
+galcard mit HTTP `409` und `sync already running for this tenant` – einfach etwas später
+erneut ausführen.
+
+5. **Regelmäßigen Sync einschalten** (optional). galcard synchronisiert dann im
+   Hintergrund alle Tenants, deren `microsoft_tenant_id` mit `MICROSOFT_TENANT_ID`
+   übereinstimmt, nacheinander
+   im angegebenen Abstand (in Minuten, mindestens `5`; leer oder `0` = aus). Der erste
+   Lauf startet etwa 30 Sekunden nach dem Start von galcard. Dieser Block setzt
+   60 Minuten und startet galcard neu:
+
+```bash
+if grep -q '^SYNC_INTERVAL_MINUTES=' .env; then
+  sed -i 's|^SYNC_INTERVAL_MINUTES=.*|SYNC_INTERVAL_MINUTES=60|' .env
+else
+  echo 'SYNC_INTERVAL_MINUTES=60' >> .env
+fi
+sudo docker compose --profile api up -d
+```
+
+   Anschließend den Tenant für den automatischen Sync freischalten, indem du seine
+   `microsoft_tenant_id` setzt. Der Block übernimmt dafür die Tenant ID aus `.env`
+   (erlaubt sind eine GUID oder eine Domain wie `contoso.onmicrosoft.com`):
+
+```bash
+MS_TENANT_ID="$(grep '^MICROSOFT_TENANT_ID=' .env | cut -d= -f2-)"
+curl -sS --fail-with-body -X PATCH "$BASE/admin/tenants/${TENANT_ID:?zuerst den Sync-Block aus Schritt 4 ausführen}" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"microsoft_tenant_id\":\"${MS_TENANT_ID:?MICROSOFT_TENANT_ID fehlt in .env}\"}" | jq .
+```
+
+   Zum Abschalten für diesen Tenant `-d '{"microsoft_tenant_id":null}'` senden. Mit
+   demselben Endpunkt lässt sich auch `display_name` ändern.
+
+   > Die Microsoft-Zugangsdaten (`MICROSOFT_*`) gelten derzeit für die ganze
+   > Installation; abgefragt wird immer der Tenant aus `MICROSOFT_TENANT_ID`. Damit
+   > nie das Verzeichnis einer fremden Organisation in einen Tenant kopiert wird,
+   > synchronisiert galcard nur Tenants ohne `microsoft_tenant_id` (nur manuell) oder
+   > mit genau dieser ID. Ist ein Tenant mit einer anderen ID verknüpft, lehnt der
+   > Sync mit HTTP `409` ab, und der automatische Sync überspringt ihn.
+
+6. **Status abfragen.** Zeigt, wann der letzte Sync erfolgreich war, wann und warum
+   der letzte fehlgeschlagen ist (gleiche Meldungen wie in der Tabelle oben) und ob
+   gerade ein Sync läuft (`running`):
+
+```bash
+curl -sS --fail-with-body "$BASE/admin/tenants/${TENANT_ID:?zuerst den Sync-Block aus Schritt 4 ausführen}/sync" -H "Authorization: Bearer $ADMIN_TOKEN" | jq .
+```
+
+   Beispiel:
+
+```json
+{
+  "tenant_id": "…",
+  "sources": [
+    {
+      "source": "microsoft_graph_users",
+      "running": false,
+      "last_success_at": "2026-01-01T08:00:02Z",
+      "last_error_at": null,
+      "last_error_message": null
+    }
+  ]
+}
+```
+
+   Ein erfolgreicher Sync löscht `last_error_at` und `last_error_message` wieder. Fehler des
+   automatischen Syncs stehen außerdem im Log (`error_code=…`):
+   `sudo docker compose --profile api logs api | grep -i sync`
 
 #### A7. HTTPS mit eigener Domain (für iPhone und iPad)
 
@@ -557,6 +628,9 @@ sudo docker compose --profile api --profile https down -v
 | Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
 | Sync liefert `502` mit „Microsoft sign-in failed …“ oder „Microsoft Graph …“ | Die Meldung nennt die Ursache, siehe Tabelle in [A6](#a6-microsoft-365-anbinden-optional). Nach Änderungen an `.env`: `sudo docker compose --profile api up -d` |
 | Sync liefert `500 Internal Server Error` | Unerwarteter interner Fehler; Details im Log: `sudo docker compose --profile api logs api` |
+| Sync liefert `409` mit `sync already running for this tenant` | Für diesen Tenant läuft bereits ein Sync (manuell oder automatisch). Warten und erneut versuchen; `running` im Status (siehe [A6](#a6-microsoft-365-anbinden-optional), Schritt 6) zeigt, ob er noch läuft. |
+| galcard startet nicht: `SYNC_INTERVAL_MINUTES must be 0 (disabled) or between 5 and 10080` | In `.env` eine ganze Zahl von `5` bis `10080` (Minuten) eintragen oder den Wert leer lassen. |
+| Automatischer Sync läuft nicht | `SYNC_INTERVAL_MINUTES` gesetzt? Alle drei `MICROSOFT_*`-Werte gesetzt (sonst steht `scheduled sync disabled` im Log)? Ist beim Tenant `microsoft_tenant_id` gesetzt (`curl -sS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" \| jq .`)? |
 | Caddy bekommt kein Zertifikat | DNS-Eintrag und offene Ports 80/443 prüfen: `sudo docker compose --profile https logs caddy` |
 
 ### B: Lokale Entwicklung mit Rust
@@ -623,6 +697,7 @@ Alle Secrets kommen aus Umgebungsvariablen:
 | `MICROSOFT_TENANT_ID` | für Sync | Entra Tenant ID |
 | `MICROSOFT_CLIENT_ID` | für Sync | Application (Client) ID der App Registration |
 | `MICROSOFT_CLIENT_SECRET` | für Sync | Client Secret der App Registration |
+| `SYNC_INTERVAL_MINUTES` | nein | Abstand des automatischen Syncs in Minuten (`5` bis `10080`). Leer oder `0` = aus (Standard). Synchronisiert alle Tenants, deren `microsoft_tenant_id` gleich `MICROSOFT_TENANT_ID` ist; braucht alle drei `MICROSOFT_*`-Werte |
 | `GALCARD_DOMAIN` | für HTTPS | Domain für Caddy (`--profile https`) |
 | `BIND_ADDR` | nein | Listen-Adresse, Standard `127.0.0.1:3000` |
 | `PUBLIC_BASE_URL` | nein | Öffentliche Basis-URL, Standard `http://localhost:3000` |
@@ -657,10 +732,34 @@ curl -X POST http://localhost:3000/admin/tenants \
   }'
 ```
 
+### Tenant ändern
+
+Fehlende Felder bleiben unverändert; `"microsoft_tenant_id": null` entfernt den Wert
+(der Tenant wird dann nicht mehr automatisch synchronisiert).
+
+```bash
+curl -X PATCH http://localhost:3000/admin/tenants/{tenant_id} \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "Demo GmbH",
+    "microsoft_tenant_id": "contoso.onmicrosoft.com"
+  }'
+```
+
 ### Sync starten
 
 ```bash
 curl -X POST http://localhost:3000/admin/tenants/{tenant_id}/sync \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
+```
+
+Antwortet mit `409 Conflict`, wenn für den Tenant bereits ein Sync läuft.
+
+### Sync-Status abfragen
+
+```bash
+curl http://localhost:3000/admin/tenants/{tenant_id}/sync \
   -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
 ```
 
