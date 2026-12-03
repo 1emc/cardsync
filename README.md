@@ -12,7 +12,7 @@ Der MVP bildet diesen technischen Flow ab:
 Microsoft 365 Tenant
     -> Microsoft Graph Full Sync /users
 Lokale PostgreSQL-Datenbank
-    -> vCard 4.0 Generierung
+    -> vCard 3.0 Generierung
 Read-only CardDAV Endpoint
     -> Basic Auth / App Password
 iOS Kontakte App
@@ -34,7 +34,7 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - `crates/domain`: Mandanten-, Kontakt-, CardDAV-User- und Privacy-Domänenmodelle.
 - `crates/graph`: Microsoft Graph Client-Credentials-Auth und Full Sync für `/users`.
 - `crates/carddav`: CardDAV-Hilfsfunktionen, Basic Auth, Argon2id-Passwort-Hashing und XML-Antworten.
-- `crates/vcard`: vCard-4.0-Builder, Escaping und ETag-Erzeugung.
+- `crates/vcard`: vCard-3.0-Builder (RFC 2426), Escaping und ETag-Erzeugung.
 - `crates/privacy`: E-Mail-Normalisierung, HMAC-SHA256-Suppression und konstante Vergleiche.
 
 ## Features in Version 0.1
@@ -161,7 +161,16 @@ und Passwort. galcard stellt dafür folgende Ressourcen bereit (alle read-only):
 - `REPORT addressbook-query` liefert immer alle Kontakte des Adressbuchs; Filter und
   `limit` werden ignoriert. `sync-collection`/`sync-token` ist nicht implementiert und
   wird daher auch nicht angeboten.
-- Die vCards werden derzeit als vCard 4.0 ausgeliefert.
+- Die vCards werden als vCard 3.0 (RFC 2426) ausgeliefert – die Version, die RFC 6352
+  von CardDAV-Servern verlangt und die iOS nativ verwendet. Eine in `address-data`
+  angefragte andere Version wird nicht ausgehandelt. Abteilung steht als zweite
+  Komponente in `ORG`, der Bürostandort (`officeLocation`) als Straße in `ADR;TYPE=WORK`.
+- Es gibt keine Obergrenze für die Zahl der Kontakte: `PROPFIND Depth: 1`,
+  `addressbook-query` und `addressbook-multiget` lesen die Kontakte seitenweise
+  (500 pro Seite) und streamen die Antwort, sodass der Speicherbedarf pro Anfrage
+  begrenzt bleibt. Ein einzelner `addressbook-multiget` ist nur durch die maximale
+  Request-Größe von 1 MiB begrenzt (gut 10.000 Hrefs); iOS fragt ohnehin in kleineren
+  Paketen ab.
 
 **Benutzername in mehreren Mandanten:** CardDAV-Benutzernamen sind nur pro Tenant
 eindeutig. Bei der automatischen Erkennung (nur Server, Benutzer, Passwort) sucht galcard
@@ -832,6 +841,12 @@ siehe [A7](#a7-https-mit-eigener-domain-für-iphone-und-ipad)). Allgemein empfoh
 - Token- und Passwortvergleiche erfolgen in konstanter Zeit (kein Timing-Leak).
 - CardDAV nutzt Basic Auth mit lokalen App-Passwörtern.
 - Passwörter werden nur als Argon2id Hash gespeichert.
+- Damit nicht jede CardDAV-Anfrage Argon2 rechnet, merkt sich der Dienst erfolgreiche
+  Prüfungen bis zu 5 Minuten im Arbeitsspeicher (höchstens 10.000 Einträge). Schlüssel
+  ist ein HMAC-SHA256 über Benutzer-ID, gespeicherten Passwort-Hash und Passwort mit
+  einem zufälligen, nur im Prozess gehaltenen Schlüssel – kein Klartextpasswort. Passwort-Rotation
+  und Deaktivierung wirken trotzdem sofort, weil Benutzer und aktueller Hash bei jeder
+  Anfrage aus der Datenbank gelesen werden. Fehlversuche werden nie gecacht.
 - App-Passwörter werden nur bei Erstellung oder Rotation im Klartext angezeigt.
 - `SUPPRESSION_SECRET` muss stabil und geheim bleiben; ein Wechsel erzeugt andere HMAC-Werte.
 - Produktiv müssen Tokens und Secrets verschlüsselt gespeichert werden.

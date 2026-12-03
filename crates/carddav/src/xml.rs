@@ -510,13 +510,37 @@ fn root_start(name: &str) -> BytesStart<'_> {
 /// # Errors
 /// Only fails on internal writer errors.
 pub fn multistatus(responses: &[DavResponse]) -> Result<String, XmlBuildError> {
+    let mut out = multistatus_open()?;
+    out.push_str(&responses_fragment(responses)?);
+    out.push_str(MULTISTATUS_CLOSE);
+    Ok(out)
+}
+
+/// Closing tag of a multistatus body started with [`multistatus_open`].
+pub const MULTISTATUS_CLOSE: &str = "</D:multistatus>";
+
+/// XML declaration and opening `<D:multistatus>` tag, for streaming a
+/// multistatus body piece by piece: `multistatus_open()`, any number of
+/// [`responses_fragment`] calls, then [`MULTISTATUS_CLOSE`].
+///
+/// # Errors
+/// Only fails on internal writer errors.
+pub fn multistatus_open() -> Result<String, XmlBuildError> {
     let mut w = Writer::new(Cursor::new(Vec::new()));
     w.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
     w.write_event(Event::Start(root_start("D:multistatus")))?;
+    Ok(String::from_utf8(w.into_inner().into_inner())?)
+}
+
+/// Serializes `<D:response>` elements without the surrounding multistatus.
+///
+/// # Errors
+/// Only fails on internal writer errors.
+pub fn responses_fragment(responses: &[DavResponse]) -> Result<String, XmlBuildError> {
+    let mut w = Writer::new(Cursor::new(Vec::new()));
     for response in responses {
         write_response(&mut w, response)?;
     }
-    w.write_event(Event::End(BytesEnd::new("D:multistatus")))?;
     Ok(String::from_utf8(w.into_inner().into_inner())?)
 }
 
@@ -728,6 +752,27 @@ mod tests {
         .unwrap();
         assert!(xml.contains("<D:href>/a&amp;b</D:href>"));
         assert!(xml.contains("FN:A &lt;B&gt; &amp; C"));
+    }
+
+    #[test]
+    fn streamed_pieces_equal_complete_multistatus() {
+        let responses = vec![
+            DavResponse::Status {
+                href: "/a".into(),
+                status: 404,
+            },
+            DavResponse::Props {
+                href: "/b".into(),
+                found: vec![(PropName::dav("getetag"), PropValue::Text("\"1\"".into()))],
+                not_found: vec![],
+            },
+        ];
+        let streamed = multistatus_open().unwrap()
+            + &responses_fragment(&responses[..1]).unwrap()
+            + &responses_fragment(&responses[1..]).unwrap()
+            + MULTISTATUS_CLOSE;
+        assert_eq!(streamed, multistatus(&responses).unwrap());
+        assert!(parse_tree(streamed.as_bytes()).unwrap().is_some());
     }
 
     #[test]

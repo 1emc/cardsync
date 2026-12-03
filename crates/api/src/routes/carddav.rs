@@ -25,6 +25,14 @@
 //! filters, `limit` and the `Depth` header of REPORT are ignored: a query always
 //! returns all delivered contacts of the address book. `sync-collection` is not
 //! implemented and therefore not advertised; clients use `CS:getctag` and entity tags.
+//!
+//! Listings (`PROPFIND Depth: 1` on the address book and `addressbook-query`)
+//! have no size cap: contacts are read in keyset pages of [`PAGE_SIZE`]
+//! and the multistatus body is streamed page by page, so memory use per
+//! request stays bounded regardless of the address book size.
+//!
+//! vCards are served as vCard 3.0 (RFC 2426), the version RFC 6352 requires
+//! and iOS uses natively; requested `address-data` versions are not negotiated.
 
 use crate::{
     app::AppState,
@@ -32,7 +40,7 @@ use crate::{
     routes::admin::ContactRow,
 };
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -40,13 +48,20 @@ use axum::{
 use carddav::xml::{
     DavResponse, Node, PropName, PropRequest, PropValue, ReportRequest, NS_CARDDAV,
 };
+use chrono::{DateTime, Utc};
 use domain::Contact;
-use sqlx::FromRow;
+use sqlx::{FromRow, PgPool};
+use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Instant;
 use uuid::Uuid;
 use vcard::VcardOptions;
 
-const MAX_PROPFIND_CONTACTS: i64 = 5_000;
+mod auth_cache;
+
+/// Contacts read from the database and serialized per streamed chunk.
+const PAGE_SIZE: usize = 500;
+const DELIVERED: &str = "tenant_id=$1 AND is_deleted=false AND is_suppressed=false";
 const PRINCIPALS_SEGMENT: &str = "_principals";
 const CARDDAV_ROOT: &str = "/carddav/";
 const VCARD_CONTENT_TYPE: &str = "text/vcard; charset=utf-8";
@@ -191,7 +206,7 @@ pub async fn contact(
                 multistatus_response(&[contact_report_response(&user, &c, &props)])
             }
             ReportRequest::AddressbookMultiget { props, hrefs } => {
-                multiget(&state, &user, &props, &hrefs).await
+                multiget(&state, &user, props, hrefs)
             }
             ReportRequest::Unsupported(_) => unsupported_report(),
         },
@@ -305,8 +320,19 @@ async fn authenticate(
         }
         return Err(ApiError::UnauthorizedBasic);
     };
+    // The user row (incl. is_active and the current hash) was just read from the
+    // database, so the cache only skips Argon2; rotation and deactivation apply
+    // immediately. See `auth_cache` for details.
+    let cache = auth_cache::global();
+    let fingerprint = cache.fingerprint(user.id, &user.password_hash, &creds.password);
+    if fingerprint.is_some_and(|fp| cache.contains(&fp, Instant::now())) {
+        return Ok(user);
+    }
     if !carddav::auth::verify_password(&creds.password, &user.password_hash) {
         return Err(ApiError::UnauthorizedBasic);
+    }
+    if let Some(fp) = fingerprint {
+        cache.insert(fp, Instant::now());
     }
     Ok(user)
 }
@@ -342,16 +368,16 @@ async fn handle_collection_like(
         }
         "REPORT" if target == Target::AddressBook => match parse_report(body)? {
             ReportRequest::AddressbookMultiget { props, hrefs } => {
-                multiget(state, user, &props, &hrefs).await
+                multiget(state, user, props, hrefs)
             }
-            ReportRequest::AddressbookQuery { props } => {
-                let responses = fetch_contacts(state, user.tenant_id)
-                    .await?
-                    .iter()
-                    .map(|c| contact_report_response(user, c, &props))
-                    .collect::<Vec<_>>();
-                multistatus_response(&responses)
-            }
+            ReportRequest::AddressbookQuery { props } => listing_response(
+                state,
+                user,
+                "",
+                props,
+                ListingKind::Report,
+                Source::All { after: None },
+            ),
             ReportRequest::Unsupported(_) => unsupported_report(),
         },
         "REPORT" => {
@@ -386,81 +412,55 @@ async fn propfind(
         Target::Home => {
             responses.push(select_props(user.home_href(), home_props(user), request));
             if depth > 0 {
-                let contacts = fetch_contacts(state, user.tenant_id).await?;
+                let ctag = collection_ctag(state, user.tenant_id).await?;
                 responses.push(select_props(
                     user.addressbook_href(),
-                    addressbook_props(user, &ctag_of(&contacts)),
+                    addressbook_props(user, &ctag),
                     request,
                 ));
             }
         }
         Target::AddressBook => {
-            let contacts = fetch_contacts(state, user.tenant_id).await?;
-            responses.push(select_props(
+            let ctag = collection_ctag(state, user.tenant_id).await?;
+            let collection = select_props(
                 user.addressbook_href(),
-                addressbook_props(user, &ctag_of(&contacts)),
+                addressbook_props(user, &ctag),
                 request,
-            ));
+            );
             if depth > 0 {
-                responses.extend(contacts.iter().map(|c| {
-                    select_props(user.contact_href(c.id), contact_props(c, false), request)
-                }));
+                let first =
+                    carddav::xml::responses_fragment(&[collection]).map_err(anyhow::Error::from)?;
+                return listing_response(
+                    state,
+                    user,
+                    &first,
+                    request.clone(),
+                    ListingKind::Propfind,
+                    Source::All { after: None },
+                );
             }
+            responses.push(collection);
         }
     }
     multistatus_response(&responses)
 }
 
-async fn multiget(
+fn multiget(
     state: &AppState,
     user: &DavUser,
-    props: &PropRequest,
-    hrefs: &[String],
+    props: PropRequest,
+    hrefs: Vec<String>,
 ) -> ApiResult<Response> {
-    if hrefs.len() > usize::try_from(MAX_PROPFIND_CONTACTS).unwrap_or(usize::MAX) {
-        return Err(ApiError::BadRequest(
-            "too many hrefs in addressbook-multiget".into(),
-        ));
-    }
-    let collection = user.addressbook_href();
-    let ids: Vec<Option<Uuid>> = hrefs
-        .iter()
-        .map(|h| carddav::href::contact_id_from_href(h, &collection))
-        .collect();
-    let wanted: Vec<Uuid> = ids.iter().flatten().copied().collect();
-    let found: Vec<Contact> = if wanted.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND id = ANY($2) AND is_deleted=false AND is_suppressed=false")
-            .bind(user.tenant_id)
-            .bind(&wanted)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect()
-    };
-    let responses = hrefs
-        .iter()
-        .zip(ids)
-        .map(|(href, id)| {
-            match id.and_then(|id| found.iter().find(|c| c.id == id)) {
-                Some(c) => {
-                    let mut response = contact_report_response(user, c, props);
-                    // Echo the href exactly as the client sent it so it can match responses.
-                    if let DavResponse::Props { href: h, .. } = &mut response {
-                        h.clone_from(href);
-                    }
-                    response
-                }
-                None => DavResponse::Status {
-                    href: href.clone(),
-                    status: 404,
-                },
-            }
-        })
-        .collect::<Vec<_>>();
-    multistatus_response(&responses)
+    // No separate cap: the request body limit (1 MiB) and the XML element limit
+    // bound the number of hrefs, and the answer is streamed in pages.
+    listing_response(
+        state,
+        user,
+        "",
+        props,
+        ListingKind::Report,
+        Source::Hrefs(hrefs.into_iter()),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -571,7 +571,7 @@ fn addressbook_props(user: &DavUser, ctag: &str) -> Vec<(PropName, PropValue)> {
                 name: PropName::carddav("address-data-type"),
                 attrs: vec![
                     ("content-type", "text/vcard".to_string()),
-                    ("version", "4.0".to_string()),
+                    ("version", vcard::VCARD_VERSION.to_string()),
                 ],
                 children: Vec::new(),
             }]),
@@ -650,27 +650,209 @@ fn select_props(
     }
 }
 
-fn ctag_of(contacts: &[Contact]) -> String {
+/// `CS:getctag` of the tenant's address book, from a light (id, `updated_at`) scan.
+async fn collection_ctag(state: &AppState, tenant_id: Uuid) -> ApiResult<String> {
+    let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(&format!(
+        "SELECT id, updated_at FROM contacts WHERE {DELIVERED}"
+    ))
+    .bind(tenant_id)
+    .fetch_all(&state.db)
+    .await?;
     let options = VcardOptions::default();
-    let etags: Vec<String> = contacts
+    let etags: Vec<String> = rows
         .iter()
-        .map(|c| vcard::contact_etag(c, &options))
+        .map(|(id, updated_at)| vcard::etag_for(*id, updated_at.timestamp_micros(), &options))
         .collect();
-    carddav::ctag::collection_ctag(etags.iter().map(String::as_str))
+    Ok(carddav::ctag::collection_ctag(
+        etags.iter().map(String::as_str),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Streamed listings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingKind {
+    /// `PROPFIND Depth: 1`: contact properties without vCard data.
+    Propfind,
+    /// `addressbook-query` / `addressbook-multiget`: `address-data` when requested.
+    Report,
+}
+
+/// Where the contacts of a streamed listing come from.
+enum Source {
+    /// All delivered contacts, read in keyset pages; `after` is the last ID emitted.
+    All { after: Option<Uuid> },
+    /// The hrefs of an `addressbook-multiget`, resolved page by page.
+    Hrefs(std::vec::IntoIter<String>),
+}
+
+/// State of a streamed multistatus body.
+struct Listing {
+    db: PgPool,
+    user: DavUser,
+    request: PropRequest,
+    kind: ListingKind,
+    source: Source,
+    /// Text emitted before the first page (XML declaration, opening tag and,
+    /// for PROPFIND, the response for the collection itself).
+    prefix: Option<String>,
+    done: bool,
+}
+
+impl Listing {
+    async fn next_chunk(mut self) -> Option<(Result<Bytes, std::io::Error>, Self)> {
+        if self.done {
+            return None;
+        }
+        let mut chunk = self.prefix.take().unwrap_or_default();
+        let (after, batch) = match &mut self.source {
+            Source::All { after } => (Some(*after), None),
+            Source::Hrefs(hrefs) => (None, Some(hrefs.take(PAGE_SIZE).collect::<Vec<_>>())),
+        };
+        let page = match (after, batch) {
+            (_, Some(batch)) => self.href_page(batch).await,
+            (after, None) => self.all_page(after.flatten()).await,
+        };
+        let Ok((responses, last_id, finished)) = page else {
+            return Some(self.abort());
+        };
+        if let Source::All { after } = &mut self.source {
+            *after = last_id.or(*after);
+        }
+        let Ok(fragment) = carddav::xml::responses_fragment(&responses) else {
+            return Some(self.abort());
+        };
+        chunk.push_str(&fragment);
+        if finished {
+            chunk.push_str(carddav::xml::MULTISTATUS_CLOSE);
+            self.done = true;
+        }
+        Some((Ok(Bytes::from(chunk)), self))
+    }
+
+    fn contact_response(&self, c: &Contact) -> DavResponse {
+        match self.kind {
+            ListingKind::Propfind => select_props(
+                self.user.contact_href(c.id),
+                contact_props(c, false),
+                &self.request,
+            ),
+            ListingKind::Report => contact_report_response(&self.user, c, &self.request),
+        }
+    }
+
+    /// Next keyset page of all delivered contacts.
+    async fn all_page(
+        &self,
+        after: Option<Uuid>,
+    ) -> Result<(Vec<DavResponse>, Option<Uuid>, bool), sqlx::Error> {
+        let rows = sqlx::query_as::<_, ContactRow>(&format!(
+            "SELECT * FROM contacts WHERE {DELIVERED} AND ($2::uuid IS NULL OR id > $2) ORDER BY id LIMIT $3"
+        ))
+        .bind(self.user.tenant_id)
+        .bind(after)
+        .bind(i64::try_from(PAGE_SIZE).unwrap_or(i64::MAX))
+        .fetch_all(&self.db)
+        .await?;
+        let contacts: Vec<Contact> = rows.into_iter().map(Into::into).collect();
+        let finished = contacts.len() < PAGE_SIZE;
+        let last = contacts.last().map(|c| c.id);
+        let responses = contacts.iter().map(|c| self.contact_response(c)).collect();
+        Ok((responses, last, finished))
+    }
+
+    /// Resolves one batch of multiget hrefs; unknown ones get a 404 response.
+    async fn href_page(
+        &self,
+        hrefs: Vec<String>,
+    ) -> Result<(Vec<DavResponse>, Option<Uuid>, bool), sqlx::Error> {
+        let finished = hrefs.len() < PAGE_SIZE;
+        let collection = self.user.addressbook_href();
+        let ids: Vec<Option<Uuid>> = hrefs
+            .iter()
+            .map(|h| carddav::href::contact_id_from_href(h, &collection))
+            .collect();
+        let wanted: Vec<Uuid> = ids.iter().flatten().copied().collect();
+        let found: HashMap<Uuid, Contact> = if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, ContactRow>(&format!(
+                "SELECT * FROM contacts WHERE {DELIVERED} AND id = ANY($2)"
+            ))
+            .bind(self.user.tenant_id)
+            .bind(&wanted)
+            .fetch_all(&self.db)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let c: Contact = row.into();
+                (c.id, c)
+            })
+            .collect()
+        };
+        let responses = hrefs
+            .into_iter()
+            .zip(ids)
+            .map(|(href, id)| match id.and_then(|id| found.get(&id)) {
+                Some(c) => {
+                    let mut response = self.contact_response(c);
+                    // Echo the href exactly as the client sent it so it can match responses.
+                    if let DavResponse::Props { href: h, .. } = &mut response {
+                        *h = href;
+                    }
+                    response
+                }
+                None => DavResponse::Status { href, status: 404 },
+            })
+            .collect();
+        Ok((responses, None, finished))
+    }
+
+    /// The status line is already sent; end the body with an error so the
+    /// client sees a failed transfer instead of a silently truncated listing.
+    fn abort(mut self) -> (Result<Bytes, std::io::Error>, Self) {
+        // Security: no query details or contact data are logged.
+        tracing::error!("failed to stream a CardDAV listing");
+        self.done = true;
+        (Err(std::io::Error::other("listing aborted")), self)
+    }
+}
+
+/// Streams a 207 multistatus with one response per contact from `source`.
+/// `first` is inserted before the contacts (e.g. the collection's own response).
+fn listing_response(
+    state: &AppState,
+    user: &DavUser,
+    first: &str,
+    request: PropRequest,
+    kind: ListingKind,
+    source: Source,
+) -> ApiResult<Response> {
+    let mut prefix = carddav::xml::multistatus_open().map_err(anyhow::Error::from)?;
+    prefix.push_str(first);
+    let listing = Listing {
+        db: state.db.clone(),
+        user: user.clone(),
+        request,
+        kind,
+        source,
+        prefix: Some(prefix),
+        done: false,
+    };
+    let stream = futures_util::stream::unfold(listing, Listing::next_chunk);
+    Ok((
+        StatusCode::MULTI_STATUS,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 // ---------------------------------------------------------------------------
 // Data access
 // ---------------------------------------------------------------------------
-
-async fn fetch_contacts(state: &AppState, tenant_id: Uuid) -> ApiResult<Vec<Contact>> {
-    let rows = sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND is_deleted=false AND is_suppressed=false ORDER BY display_name NULLS LAST, id LIMIT $2")
-        .bind(tenant_id)
-        .bind(MAX_PROPFIND_CONTACTS)
-        .fetch_all(&state.db)
-        .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
-}
 
 async fn fetch_contact(state: &AppState, tenant_id: Uuid, contact_id: Uuid) -> ApiResult<Contact> {
     let row = sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND id=$2 AND is_deleted=false AND is_suppressed=false")
