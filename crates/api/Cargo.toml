@@ -14,6 +14,7 @@ carddav = { path = "../carddav" }
 chrono.workspace = true
 domain = { path = "../domain" }
 dotenvy.workspace = true
+futures-util.workspace = true
 graph = { path = "../graph" }
 http.workspace = true
 hex.workspace = true

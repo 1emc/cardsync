@@ -175,6 +175,7 @@ const PROPFIND_HOME_LIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <A:displayname/>
     <B:max-image-size/>
     <B:max-resource-size/>
+    <B:supported-address-data/>
     <D:bulk-requests/>
     <C:getctag/>
     <A:owner/>
@@ -382,6 +383,7 @@ async fn ios_discovery_and_sync_flow() {
         assert!(ab_resp.contains("<D:displayname>Demo GmbH</D:displayname>"));
         assert!(ab_resp.contains("<C:addressbook-multiget/>"));
         assert!(ab_resp.contains("<C:addressbook-query/>"));
+        assert!(ab_resp.contains(r#"<C:address-data-type content-type="text/vcard" version="3.0"/>"#));
         assert!(!ab_resp.contains("sync-collection"));
         assert!(ab_resp.contains("<D:privilege><D:read/></D:privilege>"));
         assert!(!ab_resp.contains("<D:write"));
@@ -427,6 +429,8 @@ async fn ios_discovery_and_sync_flow() {
         let max_resp = response_for(&r.body, &max_href);
         assert!(max_resp.contains("<C:address-data>BEGIN:VCARD"));
         assert!(max_resp.contains("FN:Max Mustermann"));
+        assert!(max_resp.contains("VERSION:3.0"));
+        assert!(max_resp.contains("N:;;;;"));
         assert!(max_resp.contains("<D:getetag>"));
         assert!(response_for(&r.body, &format!("http://{addr}{erika_href}"))
             .contains("FN:Erika Musterfrau"));
@@ -545,9 +549,110 @@ async fn ios_discovery_and_sync_flow() {
         .expect("ctag");
     assert_ne!(after_insert, after_suppress);
 
+    // 17. Password rotation and deactivation apply immediately, although the
+    //     previous successful logins are in the verification cache.
+    let status_of = |addr: SocketAddr, user: String, password: String, ab: String| {
+        tokio::task::spawn_blocking(move || {
+            http(
+                addr,
+                "PROPFIND",
+                &ab,
+                Some((user.as_str(), password.as_str())),
+                &[("Depth", "0")],
+                PROPFIND_CTAG,
+            )
+            .status
+        })
+    };
+    let ok = status_of(addr, user.clone(), pw.into(), addressbook.clone());
+    assert_eq!(ok.await.expect("status"), 207);
+    let new_pw = "new-password-after-rotation";
+    sqlx::query("UPDATE carddav_users SET password_hash=$1 WHERE id=$2")
+        .bind(carddav::auth::hash_password(new_pw).expect("hash"))
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .expect("rotate");
+    let old = status_of(addr, user.clone(), pw.into(), addressbook.clone());
+    assert_eq!(
+        old.await.expect("status"),
+        401,
+        "old password after rotation"
+    );
+    let new = status_of(addr, user.clone(), new_pw.into(), addressbook.clone());
+    assert_eq!(new.await.expect("status"), 207);
+    sqlx::query("UPDATE carddav_users SET is_active=false WHERE id=$1")
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .expect("deactivate");
+    let inactive = status_of(addr, user.clone(), new_pw.into(), addressbook.clone());
+    assert_eq!(inactive.await.expect("status"), 401, "deactivated user");
+
+    // 18. No listing cap: a tenant with more contacts than one page (and more
+    //     than the former 5000 limit) is listed completely, in streamed chunks.
+    let slug_big = format!("e2e-{run}-big");
+    let tenant_big = insert_tenant(&db, &slug_big, "Big Corp").await;
+    let big_user = format!("big-{run}");
+    insert_user(&db, tenant_big, &big_user, pw).await;
+    let total: usize = 5_321;
+    sqlx::query("INSERT INTO contacts (id, tenant_id, source, source_object_id, display_name) SELECT gen_random_uuid(), $1, 'test', 'big-' || g, 'Person ' || g FROM generate_series(1, $2) AS g")
+        .bind(tenant_big)
+        .bind(i32::try_from(total).expect("count"))
+        .execute(&db)
+        .await
+        .expect("bulk insert");
+    insert_contact(&db, tenant_big, "Suppressed Big", true, false).await;
+    let big_ab = format!("/carddav/{slug_big}/default/");
+    let (bu, bab) = (big_user.clone(), big_ab.clone());
+    tokio::task::spawn_blocking(move || {
+        let auth = Some((bu.as_str(), pw));
+        let r = http(
+            addr,
+            "PROPFIND",
+            &bab,
+            auth,
+            &[("Depth", "1")],
+            PROPFIND_ETAGS,
+        );
+        assert_eq!(r.status, 207);
+        assert!(r.header("Content-Length").is_none(), "listing is streamed");
+        assert!(r.body.ends_with("</D:multistatus>"));
+        let hrefs = all_between(&r.body, "<D:href>", "</D:href>");
+        assert_eq!(hrefs.len(), total + 1);
+        let unique: std::collections::HashSet<_> = hrefs.iter().collect();
+        assert_eq!(unique.len(), total + 1);
+        assert_eq!(r.body.matches("<D:getetag>").count(), total);
+
+        // Multiget of every contact (more hrefs than one page) plus one unknown.
+        let mut wanted: Vec<String> = hrefs[1..].iter().map(|h| (*h).to_string()).collect();
+        let unknown = format!("{bab}{}.vcf", Uuid::new_v4());
+        wanted.insert(250, unknown.clone());
+        let r = http(
+            addr,
+            "REPORT",
+            &bab,
+            auth,
+            &[("Depth", "1")],
+            &multiget_body(&wanted),
+        );
+        assert_eq!(r.status, 207);
+        assert_eq!(r.body.matches("BEGIN:VCARD").count(), total);
+        let order = all_between(&r.body, "<D:href>", "</D:href>");
+        assert_eq!(order, wanted.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(response_for(&r.body, &unknown).contains("404 Not Found"));
+
+        let r = http(addr, "REPORT", &bab, auth, &[("Depth", "1")], "");
+        assert_eq!(r.status, 207);
+        assert_eq!(r.body.matches("BEGIN:VCARD").count(), total);
+        assert!(!r.body.contains("Suppressed Big"));
+    })
+    .await
+    .expect("big listing");
+
     // Cleanup (cascades to users and contacts).
     sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
-        .bind(vec![tenant_a, tenant_b])
+        .bind(vec![tenant_a, tenant_b, tenant_big])
         .execute(&db)
         .await
         .expect("cleanup");
