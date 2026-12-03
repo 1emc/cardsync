@@ -1,3 +1,31 @@
+//! Read-only `CardDAV` endpoint.
+//!
+//! Resource layout (all collection URLs end with `/`):
+//!
+//! | URL                                         | Resource                                   |
+//! |---------------------------------------------|--------------------------------------------|
+//! | `/.well-known/carddav`                      | 301 redirect to `/carddav/` (RFC 6764)     |
+//! | `/carddav/`                                 | discovery root (`current-user-principal`)  |
+//! | `/carddav/_principals/{carddav_user_id}/`   | principal of the authenticated user        |
+//! | `/carddav/{tenant_slug}/`                   | address book home (`addressbook-home-set`) |
+//! | `/carddav/{tenant_slug}/{addressbook_slug}/`| the address book collection                |
+//! | `/carddav/{tenant_slug}/{addressbook_slug}/{uuid}.vcf` | one vCard                       |
+//!
+//! `_principals` can never collide with a tenant slug because slugs may not
+//! contain `_`. The principal URL uses the internal `CardDAV` user ID so that no
+//! username (which may be an e-mail address) ends up in URLs or access logs.
+//!
+//! Basic-auth usernames are only unique per tenant. On tenant-scoped URLs the
+//! tenant comes from the path. On the discovery root the username is looked up
+//! across all tenants; if it is active in more than one tenant the request is
+//! answered with the same 401 as a wrong password (no tenant is revealed), and
+//! the client has to be configured with the full address book URL instead.
+//!
+//! Supported REPORTs: `addressbook-multiget` and `addressbook-query`. Query
+//! filters, `limit` and the `Depth` header of REPORT are ignored: a query always
+//! returns all delivered contacts of the address book. `sync-collection` is not
+//! implemented and therefore not advertised; clients use `CS:getctag` and entity tags.
+
 use crate::{
     app::AppState,
     error::{ApiError, ApiResult},
@@ -9,67 +37,130 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use carddav::xml::DavResource;
+use carddav::xml::{
+    DavResponse, Node, PropName, PropRequest, PropValue, ReportRequest, NS_CARDDAV,
+};
 use domain::Contact;
+use sqlx::FromRow;
+use std::sync::OnceLock;
 use uuid::Uuid;
 use vcard::VcardOptions;
 
 const MAX_PROPFIND_CONTACTS: i64 = 5_000;
+const PRINCIPALS_SEGMENT: &str = "_principals";
+const CARDDAV_ROOT: &str = "/carddav/";
+const VCARD_CONTENT_TYPE: &str = "text/vcard; charset=utf-8";
 
-pub async fn collection(
-    State(state): State<AppState>,
-    Path((tenant_slug, addressbook_slug)): Path<(String, String)>,
-    method: Method,
-    headers: HeaderMap,
-    _body: Bytes,
-) -> ApiResult<Response> {
-    if carddav::methods::READ_ONLY_FORBIDDEN.contains(&method.as_str()) {
-        return Ok(StatusCode::FORBIDDEN.into_response());
-    }
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// `/.well-known/carddav` (RFC 6764): redirect every method to the `CardDAV` root.
+pub async fn well_known(method: Method) -> Response {
     if method == Method::OPTIONS {
-        return Ok(options_response());
+        return options_response();
     }
-    validate_slug(&tenant_slug, "tenant_slug")?;
-    validate_slug(&addressbook_slug, "addressbook_slug")?;
-    let auth = authenticate(&state, &headers, &tenant_slug, &addressbook_slug).await?;
+    redirect_to_root()
+}
+
+/// `/` – some clients start discovery at the host root. Only `PROPFIND` is
+/// redirected; everything else stays 404 so the root does not look like a DAV server.
+pub async fn host_root(method: Method) -> Response {
     match method.as_str() {
-        "PROPFIND" => {
-            propfind_collection(
-                &state,
-                auth.tenant_id,
-                &tenant_slug,
-                &addressbook_slug,
-                depth(&headers)?,
-            )
-            .await
-        }
-        "REPORT" => report_all(&state, auth.tenant_id, &tenant_slug, &addressbook_slug).await,
-        "GET" => Ok(StatusCode::OK.into_response()),
-        _ => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
+        "PROPFIND" => redirect_to_root(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
+/// `/carddav` without trailing slash.
+pub async fn root_no_slash(method: Method) -> Response {
+    if method == Method::OPTIONS {
+        return options_response();
+    }
+    redirect_to_root()
+}
+
+/// `/carddav/`: discovery entry point.
+pub async fn root(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if let Some(res) = precheck(&method) {
+        return Ok(res);
+    }
+    let user = authenticate(&state, &headers, UserScope::Global).await?;
+    handle_collection_like(&state, &user, Target::Root, &method, &headers, &body).await
+}
+
+/// `/carddav/_principals/{user_id}/` or `/carddav/{tenant_slug}/{addressbook_slug}/`.
+///
+/// Both URL shapes have two path segments; they are told apart here because
+/// `_principals` is never a valid tenant slug.
+pub async fn collection(
+    State(state): State<AppState>,
+    Path((first, second)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if let Some(res) = precheck(&method) {
+        return Ok(res);
+    }
+    if first == PRINCIPALS_SEGMENT {
+        // An unparseable ID simply never matches a user, so it yields the same 401.
+        let user_id = Uuid::parse_str(&second).unwrap_or_else(|_| Uuid::nil());
+        let user = authenticate(&state, &headers, UserScope::Principal(user_id)).await?;
+        return handle_collection_like(&state, &user, Target::Principal, &method, &headers, &body)
+            .await;
+    }
+    validate_slug(&first, "tenant_slug")?;
+    validate_slug(&second, "addressbook_slug")?;
+    let user = authenticate(&state, &headers, UserScope::AddressBook(&first, &second)).await?;
+    handle_collection_like(&state, &user, Target::AddressBook, &method, &headers, &body).await
+}
+
+/// `/carddav/{tenant_slug}/`: the address book home.
+pub async fn home(
+    State(state): State<AppState>,
+    Path(tenant_slug): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if let Some(res) = precheck(&method) {
+        return Ok(res);
+    }
+    validate_slug(&tenant_slug, "tenant_slug")?;
+    let user = authenticate(&state, &headers, UserScope::Tenant(&tenant_slug)).await?;
+    handle_collection_like(&state, &user, Target::Home, &method, &headers, &body).await
+}
+
+/// `/carddav/{tenant_slug}/{addressbook_slug}/{uuid}.vcf`.
 pub async fn contact(
     State(state): State<AppState>,
     Path((tenant_slug, addressbook_slug, contact)): Path<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
-    _body: Bytes,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    if carddav::methods::READ_ONLY_FORBIDDEN.contains(&method.as_str()) {
-        return Ok(StatusCode::FORBIDDEN.into_response());
-    }
-    if method == Method::OPTIONS {
-        return Ok(options_response());
+    if let Some(res) = precheck(&method) {
+        return Ok(res);
     }
     validate_slug(&tenant_slug, "tenant_slug")?;
     validate_slug(&addressbook_slug, "addressbook_slug")?;
-    let auth = authenticate(&state, &headers, &tenant_slug, &addressbook_slug).await?;
+    let user = authenticate(
+        &state,
+        &headers,
+        UserScope::AddressBook(&tenant_slug, &addressbook_slug),
+    )
+    .await?;
     let uid = contact.strip_suffix(".vcf").unwrap_or(&contact);
     let contact_id = Uuid::parse_str(uid).map_err(|_| ApiError::NotFound)?;
-    let c = fetch_contact(&state, auth.tenant_id, contact_id).await?;
+    let c = fetch_contact(&state, user.tenant_id, contact_id).await?;
     match method.as_str() {
-        "GET" => {
+        "GET" | "HEAD" => {
             let etag = vcard::contact_etag(&c, &VcardOptions::default());
             if headers
                 .get(header::IF_NONE_MATCH)
@@ -81,7 +172,7 @@ pub async fn contact(
             let body = vcard::build_vcard(&c, &VcardOptions::default());
             Ok((
                 [
-                    (header::CONTENT_TYPE, "text/vcard; charset=utf-8"),
+                    (header::CONTENT_TYPE, VCARD_CONTENT_TYPE),
                     (header::ETAG, etag.as_str()),
                     (header::CACHE_CONTROL, "private, must-revalidate"),
                 ],
@@ -89,125 +180,544 @@ pub async fn contact(
             )
                 .into_response())
         }
-        "PROPFIND" | "REPORT" => report_one(&tenant_slug, &addressbook_slug, &c),
+        "PROPFIND" => {
+            let request = parse_propfind(&body)?;
+            let response =
+                select_props(user.contact_href(c.id), contact_props(&c, false), &request);
+            multistatus_response(&[response])
+        }
+        "REPORT" => match parse_report(&body)? {
+            ReportRequest::AddressbookQuery { props } => {
+                multistatus_response(&[contact_report_response(&user, &c, &props)])
+            }
+            ReportRequest::AddressbookMultiget { props, hrefs } => {
+                multiget(&state, &user, &props, &hrefs).await
+            }
+            ReportRequest::Unsupported(_) => unsupported_report(),
+        },
         _ => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
     }
 }
 
-struct AuthContext {
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+struct DavUser {
+    id: Uuid,
     tenant_id: Uuid,
+    tenant_slug: String,
+    tenant_name: String,
+    username: String,
+    addressbook_slug: String,
+    password_hash: String,
 }
+
+impl DavUser {
+    fn principal_href(&self) -> String {
+        format!("{CARDDAV_ROOT}{PRINCIPALS_SEGMENT}/{}/", self.id)
+    }
+    fn home_href(&self) -> String {
+        format!("{CARDDAV_ROOT}{}/", self.tenant_slug)
+    }
+    fn addressbook_href(&self) -> String {
+        format!(
+            "{CARDDAV_ROOT}{}/{}/",
+            self.tenant_slug, self.addressbook_slug
+        )
+    }
+    fn contact_href(&self, id: Uuid) -> String {
+        format!("{}{id}.vcf", self.addressbook_href())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UserScope<'a> {
+    /// Discovery root: username must be unique among active users of all tenants.
+    Global,
+    Tenant(&'a str),
+    AddressBook(&'a str, &'a str),
+    Principal(Uuid),
+}
+
+const USER_SELECT: &str = "SELECT c.id, c.tenant_id, t.slug AS tenant_slug, t.display_name AS tenant_name, c.username, c.addressbook_slug, c.password_hash FROM carddav_users c JOIN tenants t ON t.id=c.tenant_id WHERE c.is_active AND c.username=$1";
+
+/// Hash used to spend the same Argon2 work when no (unique) user matched,
+/// so response times do not reveal whether a username exists.
+fn dummy_hash() -> Option<&'static str> {
+    static HASH: OnceLock<Option<String>> = OnceLock::new();
+    HASH.get_or_init(|| carddav::auth::hash_password(&carddav::auth::generate_app_password()).ok())
+        .as_deref()
+}
+
 async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
-    tenant_slug: &str,
-    addressbook_slug: &str,
-) -> ApiResult<AuthContext> {
-    let Some(h) = headers
+    scope: UserScope<'_>,
+) -> ApiResult<DavUser> {
+    // Security: never log the Authorization header, the username or the password.
+    let Some(creds) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+        .and_then(carddav::auth::parse_basic_auth)
     else {
         return Err(ApiError::UnauthorizedBasic);
     };
-    let Some(creds) = carddav::auth::parse_basic_auth(h) else {
+    let rows: Vec<DavUser> = match scope {
+        UserScope::Global => {
+            sqlx::query_as(&format!("{USER_SELECT} LIMIT 2"))
+                .bind(&creds.username)
+                .fetch_all(&state.db)
+                .await?
+        }
+        UserScope::Tenant(tenant_slug) => {
+            sqlx::query_as(&format!("{USER_SELECT} AND t.slug=$2 LIMIT 2"))
+                .bind(&creds.username)
+                .bind(tenant_slug)
+                .fetch_all(&state.db)
+                .await?
+        }
+        UserScope::AddressBook(tenant_slug, addressbook_slug) => {
+            sqlx::query_as(&format!(
+                "{USER_SELECT} AND t.slug=$2 AND c.addressbook_slug=$3 LIMIT 2"
+            ))
+            .bind(&creds.username)
+            .bind(tenant_slug)
+            .bind(addressbook_slug)
+            .fetch_all(&state.db)
+            .await?
+        }
+        UserScope::Principal(user_id) => {
+            sqlx::query_as(&format!("{USER_SELECT} AND c.id=$2 LIMIT 2"))
+                .bind(&creds.username)
+                .bind(user_id)
+                .fetch_all(&state.db)
+                .await?
+        }
+    };
+    // Zero rows: unknown user. Two rows: the username is active in more than one
+    // tenant (only possible for `Global`); answer exactly like a wrong password.
+    let mut rows = rows.into_iter();
+    let (Some(user), None) = (rows.next(), rows.next()) else {
+        if let Some(hash) = dummy_hash() {
+            let _ = carddav::auth::verify_password(&creds.password, hash);
+        }
         return Err(ApiError::UnauthorizedBasic);
     };
-    let row: Option<(Uuid, String, bool)> = sqlx::query_as("SELECT c.tenant_id, c.password_hash, c.is_active FROM carddav_users c JOIN tenants t ON t.id=c.tenant_id WHERE t.slug=$1 AND c.addressbook_slug=$2 AND c.username=$3")
-        .bind(tenant_slug).bind(addressbook_slug).bind(&creds.username).fetch_optional(&state.db).await?;
-    let Some((tenant_id, password_hash, is_active)) = row else {
-        return Err(ApiError::UnauthorizedBasic);
-    };
-    if !is_active {
+    if !carddav::auth::verify_password(&creds.password, &user.password_hash) {
         return Err(ApiError::UnauthorizedBasic);
     }
-    if !carddav::auth::verify_password(&creds.password, &password_hash) {
-        return Err(ApiError::UnauthorizedBasic);
-    }
-    Ok(AuthContext { tenant_id })
+    Ok(user)
 }
 
+// ---------------------------------------------------------------------------
+// Collection-like resources
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Root,
+    Principal,
+    Home,
+    AddressBook,
+}
+
+async fn handle_collection_like(
+    state: &AppState,
+    user: &DavUser,
+    target: Target,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ApiResult<Response> {
+    match method.as_str() {
+        "PROPFIND" => {
+            let depth = match depth(headers) {
+                Ok(depth) => depth,
+                Err(res) => return Ok(*res),
+            };
+            let request = parse_propfind(body)?;
+            propfind(state, user, target, depth, &request).await
+        }
+        "REPORT" if target == Target::AddressBook => match parse_report(body)? {
+            ReportRequest::AddressbookMultiget { props, hrefs } => {
+                multiget(state, user, &props, &hrefs).await
+            }
+            ReportRequest::AddressbookQuery { props } => {
+                let responses = fetch_contacts(state, user.tenant_id)
+                    .await?
+                    .iter()
+                    .map(|c| contact_report_response(user, c, &props))
+                    .collect::<Vec<_>>();
+                multistatus_response(&responses)
+            }
+            ReportRequest::Unsupported(_) => unsupported_report(),
+        },
+        "REPORT" => {
+            // Still reject malformed bodies with 400 before answering 403.
+            parse_report(body)?;
+            unsupported_report()
+        }
+        "GET" | "HEAD" => Ok(StatusCode::OK.into_response()),
+        _ => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
+    }
+}
+
+async fn propfind(
+    state: &AppState,
+    user: &DavUser,
+    target: Target,
+    depth: u8,
+    request: &PropRequest,
+) -> ApiResult<Response> {
+    let mut responses = Vec::new();
+    match target {
+        Target::Root => responses.push(select_props(
+            CARDDAV_ROOT.to_string(),
+            root_props(user),
+            request,
+        )),
+        Target::Principal => responses.push(select_props(
+            user.principal_href(),
+            principal_props(user),
+            request,
+        )),
+        Target::Home => {
+            responses.push(select_props(user.home_href(), home_props(user), request));
+            if depth > 0 {
+                let contacts = fetch_contacts(state, user.tenant_id).await?;
+                responses.push(select_props(
+                    user.addressbook_href(),
+                    addressbook_props(user, &ctag_of(&contacts)),
+                    request,
+                ));
+            }
+        }
+        Target::AddressBook => {
+            let contacts = fetch_contacts(state, user.tenant_id).await?;
+            responses.push(select_props(
+                user.addressbook_href(),
+                addressbook_props(user, &ctag_of(&contacts)),
+                request,
+            ));
+            if depth > 0 {
+                responses.extend(contacts.iter().map(|c| {
+                    select_props(user.contact_href(c.id), contact_props(c, false), request)
+                }));
+            }
+        }
+    }
+    multistatus_response(&responses)
+}
+
+async fn multiget(
+    state: &AppState,
+    user: &DavUser,
+    props: &PropRequest,
+    hrefs: &[String],
+) -> ApiResult<Response> {
+    if hrefs.len() > usize::try_from(MAX_PROPFIND_CONTACTS).unwrap_or(usize::MAX) {
+        return Err(ApiError::BadRequest(
+            "too many hrefs in addressbook-multiget".into(),
+        ));
+    }
+    let collection = user.addressbook_href();
+    let ids: Vec<Option<Uuid>> = hrefs
+        .iter()
+        .map(|h| carddav::href::contact_id_from_href(h, &collection))
+        .collect();
+    let wanted: Vec<Uuid> = ids.iter().flatten().copied().collect();
+    let found: Vec<Contact> = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND id = ANY($2) AND is_deleted=false AND is_suppressed=false")
+            .bind(user.tenant_id)
+            .bind(&wanted)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    };
+    let responses = hrefs
+        .iter()
+        .zip(ids)
+        .map(|(href, id)| {
+            match id.and_then(|id| found.iter().find(|c| c.id == id)) {
+                Some(c) => {
+                    let mut response = contact_report_response(user, c, props);
+                    // Echo the href exactly as the client sent it so it can match responses.
+                    if let DavResponse::Props { href: h, .. } = &mut response {
+                        h.clone_from(href);
+                    }
+                    response
+                }
+                None => DavResponse::Status {
+                    href: href.clone(),
+                    status: 404,
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    multistatus_response(&responses)
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+fn dav(local: &str) -> PropName {
+    PropName::dav(local)
+}
+
+fn nodes(names: &[PropName]) -> PropValue {
+    PropValue::Nodes(names.iter().cloned().map(Node::empty).collect())
+}
+
+fn common_props(user: &DavUser) -> Vec<(PropName, PropValue)> {
+    vec![
+        (
+            dav("current-user-principal"),
+            PropValue::Hrefs(vec![user.principal_href()]),
+        ),
+        (
+            dav("current-user-privilege-set"),
+            PropValue::Nodes(vec![
+                Node::with_children(dav("privilege"), vec![Node::empty(dav("read"))]),
+                Node::with_children(
+                    dav("privilege"),
+                    vec![Node::empty(dav("read-current-user-privilege-set"))],
+                ),
+            ]),
+        ),
+    ]
+}
+
+fn root_props(user: &DavUser) -> Vec<(PropName, PropValue)> {
+    let mut props = vec![
+        (dav("resourcetype"), nodes(&[dav("collection")])),
+        (dav("displayname"), PropValue::Text("galcard".into())),
+    ];
+    props.extend(common_props(user));
+    props
+}
+
+fn principal_props(user: &DavUser) -> Vec<(PropName, PropValue)> {
+    let mut props = vec![
+        (
+            dav("resourcetype"),
+            nodes(&[dav("collection"), dav("principal")]),
+        ),
+        // The account's own username, shown only to that authenticated account.
+        (dav("displayname"), PropValue::Text(user.username.clone())),
+        (
+            dav("principal-URL"),
+            PropValue::Hrefs(vec![user.principal_href()]),
+        ),
+        (
+            PropName::carddav("addressbook-home-set"),
+            PropValue::Hrefs(vec![user.home_href()]),
+        ),
+    ];
+    props.extend(common_props(user));
+    props
+}
+
+fn home_props(user: &DavUser) -> Vec<(PropName, PropValue)> {
+    let mut props = vec![
+        (dav("resourcetype"), nodes(&[dav("collection")])),
+        (dav("displayname"), PropValue::Text("galcard".into())),
+        (dav("owner"), PropValue::Hrefs(vec![user.principal_href()])),
+    ];
+    props.extend(common_props(user));
+    props
+}
+
+fn addressbook_props(user: &DavUser, ctag: &str) -> Vec<(PropName, PropValue)> {
+    let supported_report = |report: &str| {
+        Node::with_children(
+            dav("supported-report"),
+            vec![Node::with_children(
+                dav("report"),
+                vec![Node::empty(PropName::carddav(report))],
+            )],
+        )
+    };
+    let mut props = vec![
+        (
+            dav("resourcetype"),
+            nodes(&[dav("collection"), PropName::carddav("addressbook")]),
+        ),
+        (
+            dav("displayname"),
+            PropValue::Text(user.tenant_name.clone()),
+        ),
+        (dav("owner"), PropValue::Hrefs(vec![user.principal_href()])),
+        (
+            PropName::calendarserver("getctag"),
+            PropValue::Text(ctag.to_string()),
+        ),
+        (
+            dav("supported-report-set"),
+            PropValue::Nodes(vec![
+                supported_report("addressbook-multiget"),
+                supported_report("addressbook-query"),
+            ]),
+        ),
+        (
+            PropName::carddav("supported-address-data"),
+            PropValue::Nodes(vec![Node {
+                name: PropName::carddav("address-data-type"),
+                attrs: vec![
+                    ("content-type", "text/vcard".to_string()),
+                    ("version", "4.0".to_string()),
+                ],
+                children: Vec::new(),
+            }]),
+        ),
+    ];
+    props.extend(common_props(user));
+    props
+}
+
+fn contact_props(c: &Contact, with_data: bool) -> Vec<(PropName, PropValue)> {
+    let options = VcardOptions::default();
+    let mut props = vec![
+        (dav("resourcetype"), PropValue::Nodes(Vec::new())),
+        (
+            dav("getetag"),
+            PropValue::Text(vcard::contact_etag(c, &options)),
+        ),
+        (
+            dav("getcontenttype"),
+            PropValue::Text(VCARD_CONTENT_TYPE.into()),
+        ),
+    ];
+    if with_data {
+        props.push((
+            PropName::carddav("address-data"),
+            PropValue::Text(vcard::build_vcard(c, &options)),
+        ));
+    }
+    props
+}
+
+fn contact_report_response(user: &DavUser, c: &Contact, props: &PropRequest) -> DavResponse {
+    // `address-data` is only produced when it can be part of the answer.
+    let with_data = match props {
+        PropRequest::Prop(names) => names.iter().any(|n| n.is(NS_CARDDAV, "address-data")),
+        PropRequest::AllProp | PropRequest::PropName => true,
+    };
+    select_props(user.contact_href(c.id), contact_props(c, with_data), props)
+}
+
+/// Builds one `<D:response>` from the available properties of a resource.
+fn select_props(
+    href: String,
+    available: Vec<(PropName, PropValue)>,
+    request: &PropRequest,
+) -> DavResponse {
+    match request {
+        PropRequest::AllProp => DavResponse::Props {
+            href,
+            found: available,
+            not_found: Vec::new(),
+        },
+        PropRequest::PropName => DavResponse::Props {
+            href,
+            found: available
+                .into_iter()
+                .map(|(name, _)| (name, PropValue::Empty))
+                .collect(),
+            not_found: Vec::new(),
+        },
+        PropRequest::Prop(names) => {
+            let mut found = Vec::new();
+            let mut not_found = Vec::new();
+            for name in names {
+                match available.iter().find(|(n, _)| n == name) {
+                    Some(prop) => found.push(prop.clone()),
+                    None => not_found.push(name.clone()),
+                }
+            }
+            DavResponse::Props {
+                href,
+                found,
+                not_found,
+            }
+        }
+    }
+}
+
+fn ctag_of(contacts: &[Contact]) -> String {
+    let options = VcardOptions::default();
+    let etags: Vec<String> = contacts
+        .iter()
+        .map(|c| vcard::contact_etag(c, &options))
+        .collect();
+    carddav::ctag::collection_ctag(etags.iter().map(String::as_str))
+}
+
+// ---------------------------------------------------------------------------
+// Data access
+// ---------------------------------------------------------------------------
+
 async fn fetch_contacts(state: &AppState, tenant_id: Uuid) -> ApiResult<Vec<Contact>> {
-    let rows = sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND is_deleted=false AND is_suppressed=false ORDER BY display_name NULLS LAST LIMIT $2")
+    let rows = sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND is_deleted=false AND is_suppressed=false ORDER BY display_name NULLS LAST, id LIMIT $2")
         .bind(tenant_id)
         .bind(MAX_PROPFIND_CONTACTS)
         .fetch_all(&state.db)
         .await?;
     Ok(rows.into_iter().map(Into::into).collect())
 }
+
 async fn fetch_contact(state: &AppState, tenant_id: Uuid, contact_id: Uuid) -> ApiResult<Contact> {
     let row = sqlx::query_as::<_, ContactRow>("SELECT * FROM contacts WHERE tenant_id=$1 AND id=$2 AND is_deleted=false AND is_suppressed=false")
         .bind(tenant_id).bind(contact_id).fetch_optional(&state.db).await?.ok_or(ApiError::NotFound)?;
     Ok(row.into())
 }
 
-async fn propfind_collection(
-    state: &AppState,
-    tenant_id: Uuid,
-    tenant_slug: &str,
-    addressbook_slug: &str,
-    depth: u8,
-) -> ApiResult<Response> {
-    let mut resources = vec![DavResource {
-        href: format!("/carddav/{tenant_slug}/{addressbook_slug}/"),
-        etag: None,
-        content_type: None,
-        body: None,
-    }];
-    if depth > 0 {
-        for c in fetch_contacts(state, tenant_id).await? {
-            resources.push(resource_for(tenant_slug, addressbook_slug, &c, false));
-        }
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Answers read-only violations and `OPTIONS` before authentication.
+fn precheck(method: &Method) -> Option<Response> {
+    if carddav::methods::READ_ONLY_FORBIDDEN.contains(&method.as_str()) {
+        return Some(StatusCode::FORBIDDEN.into_response());
     }
-    xml_response(carddav::xml::multistatus(&resources).map_err(anyhow::Error::from)?)
-}
-async fn report_all(
-    state: &AppState,
-    tenant_id: Uuid,
-    tenant_slug: &str,
-    addressbook_slug: &str,
-) -> ApiResult<Response> {
-    let resources = fetch_contacts(state, tenant_id)
-        .await?
-        .iter()
-        .map(|c| resource_for(tenant_slug, addressbook_slug, c, true))
-        .collect::<Vec<_>>();
-    xml_response(carddav::xml::multistatus(&resources).map_err(anyhow::Error::from)?)
-}
-fn report_one(tenant_slug: &str, addressbook_slug: &str, c: &Contact) -> ApiResult<Response> {
-    xml_response(
-        carddav::xml::multistatus(&[resource_for(tenant_slug, addressbook_slug, c, true)])
-            .map_err(anyhow::Error::from)?,
-    )
-}
-fn resource_for(
-    tenant_slug: &str,
-    addressbook_slug: &str,
-    c: &Contact,
-    include_body: bool,
-) -> DavResource {
-    let body = include_body.then(|| vcard::build_vcard(c, &VcardOptions::default()));
-    DavResource {
-        href: format!("/carddav/{tenant_slug}/{addressbook_slug}/{}.vcf", c.id),
-        etag: Some(vcard::contact_etag(c, &VcardOptions::default())),
-        content_type: Some("text/vcard; charset=utf-8".into()),
-        body,
+    if method == Method::OPTIONS {
+        return Some(options_response());
     }
+    None
 }
-fn depth(headers: &HeaderMap) -> ApiResult<u8> {
+
+fn parse_propfind(body: &[u8]) -> ApiResult<PropRequest> {
+    carddav::xml::parse_propfind(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+fn parse_report(body: &[u8]) -> ApiResult<ReportRequest> {
+    carddav::xml::parse_report(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+/// Parses the `Depth` header for PROPFIND. A missing header is treated as `0`.
+/// `infinity` is refused with `403` and `DAV:propfind-finite-depth` (RFC 4918 9.1).
+fn depth(headers: &HeaderMap) -> Result<u8, Box<Response>> {
     let value = headers
         .get("Depth")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("0")
         .trim();
     match value {
-        "infinity" => Err(ApiError::BadRequest(
-            "Depth: infinity is not supported".into(),
-        )),
-        "0" | "1" => value
-            .parse::<u8>()
-            .map_err(|_| ApiError::BadRequest("invalid Depth header".into())),
-        _ => Err(ApiError::BadRequest(
-            "Depth must be 0 or 1 for CardDAV collections".into(),
+        "0" => Ok(0),
+        "1" => Ok(1),
+        v if v.eq_ignore_ascii_case("infinity") => Err(Box::new(dav_error(
+            StatusCode::FORBIDDEN,
+            &PropName::dav("propfind-finite-depth"),
+        ))),
+        _ => Err(Box::new(
+            ApiError::BadRequest("Depth must be 0 or 1".into()).into_response(),
         )),
     }
 }
@@ -228,20 +738,128 @@ fn validate_slug(slug: &str, field: &str) -> ApiResult<()> {
     }
     Ok(())
 }
-fn xml_response(body: String) -> ApiResult<Response> {
+
+fn multistatus_response(responses: &[DavResponse]) -> ApiResult<Response> {
+    let body = carddav::xml::multistatus(responses).map_err(anyhow::Error::from)?;
     Ok((
+        StatusCode::MULTI_STATUS,
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
         body,
     )
         .into_response())
 }
+
+fn dav_error(status: StatusCode, condition: &PropName) -> Response {
+    match carddav::xml::error_body(condition) {
+        Ok(body) => (
+            status,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(_) => status.into_response(),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn unsupported_report() -> ApiResult<Response> {
+    Ok(dav_error(
+        StatusCode::FORBIDDEN,
+        &PropName::dav("supported-report"),
+    ))
+}
+
+fn redirect_to_root() -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, CARDDAV_ROOT)],
+    )
+        .into_response()
+}
+
 fn options_response() -> Response {
     let mut res = StatusCode::NO_CONTENT.into_response();
+    // Class 2 (locking) is deliberately not advertised: LOCK/UNLOCK are refused.
     res.headers_mut()
-        .insert("DAV", HeaderValue::from_static("1, 2, addressbook"));
+        .insert("DAV", HeaderValue::from_static("1, 3, addressbook"));
     res.headers_mut().insert(
         header::ALLOW,
-        HeaderValue::from_static("OPTIONS, PROPFIND, REPORT, GET"),
+        HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND, REPORT"),
     );
     res
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::format_push_string)]
+mod e2e;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn user() -> DavUser {
+        DavUser {
+            id: Uuid::nil(),
+            tenant_id: Uuid::nil(),
+            tenant_slug: "demo".into(),
+            tenant_name: "Demo GmbH".into(),
+            username: "iphone".into(),
+            addressbook_slug: "default".into(),
+            password_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn hrefs_follow_url_scheme() {
+        let u = user();
+        assert_eq!(
+            u.principal_href(),
+            "/carddav/_principals/00000000-0000-0000-0000-000000000000/"
+        );
+        assert_eq!(u.home_href(), "/carddav/demo/");
+        assert_eq!(u.addressbook_href(), "/carddav/demo/default/");
+    }
+
+    #[test]
+    fn select_props_splits_found_and_missing() {
+        let request =
+            PropRequest::Prop(vec![PropName::calendarserver("getctag"), dav("sync-token")]);
+        let DavResponse::Props {
+            found, not_found, ..
+        } = select_props("/x/".into(), addressbook_props(&user(), "\"c\""), &request)
+        else {
+            panic!("expected props");
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(not_found, vec![dav("sync-token")]);
+    }
+
+    #[test]
+    fn supported_reports_do_not_include_sync_collection() {
+        let xml = carddav::xml::multistatus(&[select_props(
+            "/x/".into(),
+            addressbook_props(&user(), "\"c\""),
+            &PropRequest::AllProp,
+        )])
+        .unwrap();
+        assert!(xml.contains("<C:addressbook-multiget/>"));
+        assert!(xml.contains("<C:addressbook-query/>"));
+        assert!(!xml.contains("sync-collection"));
+    }
+
+    #[test]
+    fn options_and_read_only_methods() {
+        let res = precheck(&Method::OPTIONS).unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(res.headers()["DAV"]
+            .to_str()
+            .unwrap()
+            .contains("addressbook"));
+        for m in carddav::methods::READ_ONLY_FORBIDDEN {
+            let res = precheck(&Method::from_bytes(m.as_bytes()).unwrap()).unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m}");
+        }
+        assert!(precheck(&Method::from_bytes(b"PROPFIND").unwrap()).is_none());
+    }
 }

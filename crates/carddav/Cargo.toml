@@ -15,5 +15,6 @@ password-hash.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
