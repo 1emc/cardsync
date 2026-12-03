@@ -247,6 +247,7 @@ dependencies = [
  "quick-xml",
  "rand 0.8.8",
  "serde",
+ "sha2",
  "thiserror 1.0.69",
  "uuid",
 ]

@@ -24,7 +24,7 @@ iOS Kontakte App
 - read-only CardDAV
 - not production ready yet
 - kein Admin-Portal, kein Billing, kein LDAP, keine Kontaktfotos
-- Kompatibilität mit der iOS-Kontakte-App noch nicht auf echten Geräten verifiziert
+- CardDAV-Discovery (`/.well-known/carddav`, Principal, Address-Book-Home) und Sync sind implementiert und automatisiert getestet (nachgestellte iOS-Request-Folge, `vdirsyncer`); auf einem echten iPhone/iPad ist die Kompatibilität noch nicht verifiziert
 
 ## Architektur
 
@@ -44,9 +44,11 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Mandanten anlegen und auflisten.
 - CardDAV-User anlegen und Passwort rotieren; Klartextpasswort wird nur einmal zurückgegeben.
 - Testkontakte anlegen.
-- Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist.
+- Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist – manuell per Admin API
+  oder regelmäßig im Hintergrund (`SYNC_INTERVAL_MINUTES`), mit Statusabfrage und gespeicherter Fehlerursache.
 - PostgreSQL-Migrationen für Tenants, Connections, Contacts, CardDAV Users, Sync State, Suppression und Audit Log.
-- Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT`, `GET`.
+- Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT` (`addressbook-multiget`, `addressbook-query`), `GET`/`HEAD`.
+- CardDAV-Discovery nach RFC 6764/6352: `/.well-known/carddav`, `current-user-principal`, `addressbook-home-set`, `CS:getctag`.
 - Blockierung von `PUT`, `DELETE`, `MKCOL`, `PROPPATCH`, `MOVE`, `COPY`, `LOCK`, `UNLOCK` mit `403 Forbidden`.
 - Privacy Suppression per HMAC-SHA256 statt Klartext-E-Mail-Speicherung.
 
@@ -136,6 +138,41 @@ Der MVP nutzt Full Sync. Der Code und das Datenmodell enthalten bereits `sync_st
 - Server URL Beispiel: `https://carddav.example.com/carddav/demo/default/`.
 - Port: `443`.
 - SSL: aktivieren.
+
+### Wie ein CardDAV-Client das Adressbuch findet
+
+iOS (und andere Clients wie DAVx⁵ oder vdirsyncer) brauchen nur Server, Benutzername
+und Passwort. galcard stellt dafür folgende Ressourcen bereit (alle read-only):
+
+| URL | Ressource |
+|---|---|
+| `/.well-known/carddav` | `301`-Weiterleitung auf `/carddav/` (RFC 6764); `PROPFIND /` wird ebenfalls dorthin umgeleitet |
+| `/carddav/` | Einstieg; liefert `current-user-principal` des angemeldeten Zugangs |
+| `/carddav/_principals/<id>/` | Principal des Zugangs; liefert `addressbook-home-set` und `principal-URL` |
+| `/carddav/<tenant>/` | Address-Book-Home; listet bei `Depth: 1` das Adressbuch |
+| `/carddav/<tenant>/<adressbuch>/` | Adressbuch (`resourcetype` = `collection` + `addressbook`, `CS:getctag`, `supported-report-set`) |
+| `/carddav/<tenant>/<adressbuch>/<uuid>.vcf` | einzelne vCard (`getetag`, `GET`) |
+
+- `PROPFIND` beantwortet genau die angefragten Properties; unbekannte Properties
+  stehen mit `404 Not Found` im selben `207 Multi-Status`. `Depth: 0` und `1` werden
+  unterstützt, `Depth: infinity` wird mit `403` abgelehnt.
+- `CS:getctag` ändert sich, sobald ein ausgeliefertes Kontakt-Objekt hinzukommt, sich
+  ändert oder wegfällt (gelöscht oder unterdrückt). Ein Client lädt dann per
+  `PROPFIND Depth: 1` die ETags und per `REPORT addressbook-multiget` nur die
+  geänderten vCards.
+- `REPORT addressbook-query` liefert immer alle Kontakte des Adressbuchs; Filter und
+  `limit` werden ignoriert. `sync-collection`/`sync-token` ist nicht implementiert und
+  wird daher auch nicht angeboten.
+- Die vCards werden derzeit als vCard 4.0 ausgeliefert.
+
+**Benutzername in mehreren Mandanten:** CardDAV-Benutzernamen sind nur pro Tenant
+eindeutig. Bei der automatischen Erkennung (nur Server, Benutzer, Passwort) sucht galcard
+den Benutzernamen über alle Tenants. Ist derselbe Benutzername in mehr als einem Tenant
+aktiv, antwortet galcard dort mit `401`, ohne zu verraten, welche Tenants es gibt. In
+diesem Fall muss im Client die vollständige Account-URL
+`https://<host>/carddav/<tenant>/<adressbuch>/` eingetragen werden (iOS: **Erweiterte
+Einstellungen → Account-URL**); ab dort funktioniert die Erkennung wieder normal.
+Am einfachsten vermeidest du das mit eindeutigen Benutzernamen.
 
 Beispielwerte für eine spätere MDM-Verteilung:
 
@@ -229,6 +266,7 @@ SUPPRESSION_SECRET=$(openssl rand -hex 32)
 MICROSOFT_TENANT_ID=
 MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
+SYNC_INTERVAL_MINUTES=
 GALCARD_DOMAIN=
 RUST_LOG=info
 EOF
@@ -378,13 +416,82 @@ HTTP `502` und einem konkreten Hinweis, z. B.:
 | `the client secret is invalid` (AADSTS7000215) | Falscher Wert in `MICROSOFT_CLIENT_SECRET` – oft wurde die Secret-**ID** statt des Secret-**Werts** kopiert |
 | `the client secret has expired` (AADSTS7000222) | Neues Secret in der App Registration anlegen |
 | `the tenant was not found` (AADSTS90002/900023) | `MICROSOFT_TENANT_ID` prüfen |
+| `409` `this tenant is linked to a different Microsoft tenant …` | `microsoft_tenant_id` des Tenants passt nicht zu `MICROSOFT_TENANT_ID`; per `PATCH` korrigieren oder auf `null` setzen |
 | `not a valid application ID` / `application was not found` | `MICROSOFT_CLIENT_ID` prüfen |
 | `Microsoft Graph denied access` | Application Permission `User.Read.All` und Admin Consent fehlen |
 | `blocked by a Conditional Access policy` | Eine Richtlinie im Tenant blockiert die App |
 | `throttling requests` / `unreachable or unavailable` | Später erneut versuchen |
 
-> Die Synchronisation läuft im MVP nur, wenn du diesen Befehl aufrufst. Für einen
-> regelmäßigen Abgleich kannst du ihn z. B. per `cron` ausführen.
+Läuft für denselben Tenant gerade schon ein Sync (z. B. der automatische), antwortet
+galcard mit HTTP `409` und `sync already running for this tenant` – einfach etwas später
+erneut ausführen.
+
+5. **Regelmäßigen Sync einschalten** (optional). galcard synchronisiert dann im
+   Hintergrund alle Tenants, deren `microsoft_tenant_id` mit `MICROSOFT_TENANT_ID`
+   übereinstimmt, nacheinander
+   im angegebenen Abstand (in Minuten, mindestens `5`; leer oder `0` = aus). Der erste
+   Lauf startet etwa 30 Sekunden nach dem Start von galcard. Dieser Block setzt
+   60 Minuten und startet galcard neu:
+
+```bash
+if grep -q '^SYNC_INTERVAL_MINUTES=' .env; then
+  sed -i 's|^SYNC_INTERVAL_MINUTES=.*|SYNC_INTERVAL_MINUTES=60|' .env
+else
+  echo 'SYNC_INTERVAL_MINUTES=60' >> .env
+fi
+sudo docker compose --profile api up -d
+```
+
+   Anschließend den Tenant für den automatischen Sync freischalten, indem du seine
+   `microsoft_tenant_id` setzt. Der Block übernimmt dafür die Tenant ID aus `.env`
+   (erlaubt sind eine GUID oder eine Domain wie `contoso.onmicrosoft.com`):
+
+```bash
+MS_TENANT_ID="$(grep '^MICROSOFT_TENANT_ID=' .env | cut -d= -f2-)"
+curl -sS --fail-with-body -X PATCH "$BASE/admin/tenants/${TENANT_ID:?zuerst den Sync-Block aus Schritt 4 ausführen}" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"microsoft_tenant_id\":\"${MS_TENANT_ID:?MICROSOFT_TENANT_ID fehlt in .env}\"}" | jq .
+```
+
+   Zum Abschalten für diesen Tenant `-d '{"microsoft_tenant_id":null}'` senden. Mit
+   demselben Endpunkt lässt sich auch `display_name` ändern.
+
+   > Die Microsoft-Zugangsdaten (`MICROSOFT_*`) gelten derzeit für die ganze
+   > Installation; abgefragt wird immer der Tenant aus `MICROSOFT_TENANT_ID`. Damit
+   > nie das Verzeichnis einer fremden Organisation in einen Tenant kopiert wird,
+   > synchronisiert galcard nur Tenants ohne `microsoft_tenant_id` (nur manuell) oder
+   > mit genau dieser ID. Ist ein Tenant mit einer anderen ID verknüpft, lehnt der
+   > Sync mit HTTP `409` ab, und der automatische Sync überspringt ihn.
+
+6. **Status abfragen.** Zeigt, wann der letzte Sync erfolgreich war, wann und warum
+   der letzte fehlgeschlagen ist (gleiche Meldungen wie in der Tabelle oben) und ob
+   gerade ein Sync läuft (`running`):
+
+```bash
+curl -sS --fail-with-body "$BASE/admin/tenants/${TENANT_ID:?zuerst den Sync-Block aus Schritt 4 ausführen}/sync" -H "Authorization: Bearer $ADMIN_TOKEN" | jq .
+```
+
+   Beispiel:
+
+```json
+{
+  "tenant_id": "…",
+  "sources": [
+    {
+      "source": "microsoft_graph_users",
+      "running": false,
+      "last_success_at": "2026-01-01T08:00:02Z",
+      "last_error_at": null,
+      "last_error_message": null
+    }
+  ]
+}
+```
+
+   Ein erfolgreicher Sync löscht `last_error_at` und `last_error_message` wieder. Fehler des
+   automatischen Syncs stehen außerdem im Log (`error_code=…`):
+   `sudo docker compose --profile api logs api | grep -i sync`
 
 #### A7. HTTPS mit eigener Domain (für iPhone und iPad)
 
@@ -437,11 +544,25 @@ hinzufügen → Andere → CardDAV-Account hinzufügen** (bei älteren iOS-Versi
 | Passwort | das Passwort aus A5 |
 | Beschreibung | z. B. `Firmenadressbuch` |
 
-Klappt die automatische Erkennung nicht, unter **Erweiterte Einstellungen** die
-Account-URL `https://carddav.example.com/carddav/demo/default/` eintragen.
+iOS findet das Adressbuch automatisch über `/.well-known/carddav` (siehe
+[Wie ein CardDAV-Client das Adressbuch findet](#wie-ein-carddav-client-das-adressbuch-findet)).
+Nach dem Sichern erscheint unter **Kontakte → Listen** ein Adressbuch mit dem Namen des
+Tenants (z. B. `Demo GmbH`); es ist schreibgeschützt.
 
-> Hinweis: galcard ist ein MVP. Die Kompatibilität mit der iOS-Kontakte-App ist
-> noch nicht auf echten Geräten verifiziert (siehe [Status](#status)).
+Klappt die automatische Erkennung nicht – oder gibt es denselben Benutzernamen in
+mehreren Tenants –, unter **Erweiterte Einstellungen** die Account-URL
+`https://carddav.example.com/carddav/demo/default/` eintragen.
+
+Optional vorab prüfen, ob die Erkennung funktioniert (ersetze Domain, Benutzer und
+Passwort); die Ausgabe enthält `<D:current-user-principal>`:
+
+```bash
+curl -sS -L -X PROPFIND -H "Depth: 0" -u "iphone:PASSWORT" https://carddav.example.com/.well-known/carddav; echo
+```
+
+> Hinweis: galcard ist ein MVP. Discovery und Sync sind automatisiert gegen die
+> nachgestellte Request-Folge der iOS-Kontakte-App und gegen `vdirsyncer` getestet,
+> aber noch nicht auf einem echten iPhone/iPad verifiziert (siehe [Status](#status)).
 
 #### Betrieb: Logs, Update, Backup, Deinstallation
 
@@ -506,12 +627,15 @@ sudo docker compose --profile api --profile https down -v
 | `ADMIN_API_TOKEN fehlt in .env` | Schritt A3 im Verzeichnis `~/cardsync` ausführen. |
 | `curl: (7) Failed to connect to localhost port 3000` | Dienst startet noch oder ist abgestürzt: `sudo docker compose --profile api logs api` |
 | `401 Unauthorized` bei Admin-Befehlen | Block mit `ADMIN_TOKEN` aus A5 im aktuellen Terminal erneut ausführen. |
-| `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). |
+| `401 Unauthorized` bei CardDAV | Benutzername/Passwort prüfen; neues Passwort per `rotate-password` (siehe [API Beispiele](#api-beispiele)). Gibt es den Benutzernamen in mehreren Tenants, schlägt nur die automatische Erkennung fehl: vollständige Account-URL eintragen (siehe [A8](#a8-adressbuch-auf-dem-iphone-einrichten)). |
 | `TENANT_ID: zuerst den Tenant-Block ausführen` | Den Tenant-Block aus A5 im selben Terminal ausführen. Shell-Variablen gehen in einem neuen Terminal verloren. |
 | Sync meldet `Microsoft Graph credentials are not configured` | In `.env` fehlt mindestens einer der drei `MICROSOFT_*`-Werte. Ergänzen und `sudo docker compose --profile api up -d` ausführen. |
 | Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
 | Sync liefert `502` mit „Microsoft sign-in failed …“ oder „Microsoft Graph …“ | Die Meldung nennt die Ursache, siehe Tabelle in [A6](#a6-microsoft-365-anbinden-optional). Nach Änderungen an `.env`: `sudo docker compose --profile api up -d` |
 | Sync liefert `500 Internal Server Error` | Unerwarteter interner Fehler; Details im Log: `sudo docker compose --profile api logs api` |
+| Sync liefert `409` mit `sync already running for this tenant` | Für diesen Tenant läuft bereits ein Sync (manuell oder automatisch). Warten und erneut versuchen; `running` im Status (siehe [A6](#a6-microsoft-365-anbinden-optional), Schritt 6) zeigt, ob er noch läuft. |
+| galcard startet nicht: `SYNC_INTERVAL_MINUTES must be 0 (disabled) or between 5 and 10080` | In `.env` eine ganze Zahl von `5` bis `10080` (Minuten) eintragen oder den Wert leer lassen. |
+| Automatischer Sync läuft nicht | `SYNC_INTERVAL_MINUTES` gesetzt? Alle drei `MICROSOFT_*`-Werte gesetzt (sonst steht `scheduled sync disabled` im Log)? Ist beim Tenant `microsoft_tenant_id` gesetzt (`curl -sS "$BASE/admin/tenants" -H "Authorization: Bearer $ADMIN_TOKEN" \| jq .`)? |
 | Caddy bekommt kein Zertifikat | DNS-Eintrag und offene Ports 80/443 prüfen: `sudo docker compose --profile https logs caddy` |
 
 ### B: Lokale Entwicklung mit Rust
@@ -578,6 +702,7 @@ Alle Secrets kommen aus Umgebungsvariablen:
 | `MICROSOFT_TENANT_ID` | für Sync | Entra Tenant ID |
 | `MICROSOFT_CLIENT_ID` | für Sync | Application (Client) ID der App Registration |
 | `MICROSOFT_CLIENT_SECRET` | für Sync | Client Secret der App Registration |
+| `SYNC_INTERVAL_MINUTES` | nein | Abstand des automatischen Syncs in Minuten (`5` bis `10080`). Leer oder `0` = aus (Standard). Synchronisiert alle Tenants, deren `microsoft_tenant_id` gleich `MICROSOFT_TENANT_ID` ist; braucht alle drei `MICROSOFT_*`-Werte |
 | `GALCARD_DOMAIN` | für HTTPS | Domain für Caddy (`--profile https`) |
 | `BIND_ADDR` | nein | Listen-Adresse, Standard `127.0.0.1:3000` |
 | `PUBLIC_BASE_URL` | nein | Öffentliche Basis-URL, Standard `http://localhost:3000` |
@@ -612,10 +737,34 @@ curl -X POST http://localhost:3000/admin/tenants \
   }'
 ```
 
+### Tenant ändern
+
+Fehlende Felder bleiben unverändert; `"microsoft_tenant_id": null` entfernt den Wert
+(der Tenant wird dann nicht mehr automatisch synchronisiert).
+
+```bash
+curl -X PATCH http://localhost:3000/admin/tenants/{tenant_id} \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "Demo GmbH",
+    "microsoft_tenant_id": "contoso.onmicrosoft.com"
+  }'
+```
+
 ### Sync starten
 
 ```bash
 curl -X POST http://localhost:3000/admin/tenants/{tenant_id}/sync \
+  -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
+```
+
+Antwortet mit `409 Conflict`, wenn für den Tenant bereits ein Sync läuft.
+
+### Sync-Status abfragen
+
+```bash
+curl http://localhost:3000/admin/tenants/{tenant_id}/sync \
   -H "Authorization: Bearer dev-admin-token-change-me-to-32plus-chars"
 ```
 
@@ -689,20 +838,58 @@ curl -u ios-demo:generated-password \
   http://localhost:3000/carddav/demo/default/{contact_id}.vcf
 ```
 
+### Discovery
+
+```bash
+curl -L -X PROPFIND -u ios-demo:generated-password \
+  -H "Depth: 0" \
+  --data '<propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>' \
+  http://localhost:3000/.well-known/carddav
+```
+
 ### PROPFIND
 
 ```bash
 curl -X PROPFIND -u ios-demo:generated-password \
   -H "Depth: 1" \
+  --data '<propfind xmlns="DAV:" xmlns:CS="http://calendarserver.org/ns/"><prop><resourcetype/><getetag/><CS:getctag/></prop></propfind>' \
   http://localhost:3000/carddav/demo/default/
 ```
 
+Ohne Request-Body wird `allprop` angenommen.
+
 ### REPORT
+
+`addressbook-multiget` liefert genau die angefragten vCards (unbekannte Hrefs mit `404`):
 
 ```bash
 curl -X REPORT -u ios-demo:generated-password \
   -H "Content-Type: application/xml" \
+  --data '<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop><D:href>/carddav/demo/default/{contact_id}.vcf</D:href></C:addressbook-multiget>' \
   http://localhost:3000/carddav/demo/default/
+```
+
+`addressbook-query` liefert alle Kontakte (Filter werden ignoriert); ein `REPORT` ohne Body
+wird genauso behandelt:
+
+```bash
+curl -X REPORT -u ios-demo:generated-password \
+  -H "Content-Type: application/xml" \
+  --data '<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop></C:addressbook-query>' \
+  http://localhost:3000/carddav/demo/default/
+```
+
+### Ende-zu-Ende-Test
+
+Der Test `ios_discovery_and_sync_flow` spielt die Request-Folge der iOS-Kontakte-App
+gegen eine echte PostgreSQL-Datenbank nach (Discovery, Principal, Home, `getctag`,
+ETags, `addressbook-multiget`) und prüft Änderungserkennung, Mandantentrennung und
+Read-only. Ohne `GALCARD_TEST_DATABASE_URL` wird er übersprungen. Nur gegen eine
+Wegwerf-Datenbank ausführen:
+
+```bash
+GALCARD_TEST_DATABASE_URL=postgres://galcard:galcard@127.0.0.1:5432/galcard \
+  cargo test -p api ios_discovery_and_sync_flow
 ```
 
 ## Infrastruktur
