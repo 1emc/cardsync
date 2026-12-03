@@ -84,6 +84,10 @@ impl From<crate::sync::SyncError> for ApiError {
             SyncError::AlreadyRunning => {
                 Self::Conflict("sync already running for this tenant".into())
             }
+            SyncError::DirectoryMismatch => Self::Conflict(
+                "this tenant is linked to a different Microsoft tenant than MICROSOFT_TENANT_ID; sync refused so no other organization's directory is copied"
+                    .into(),
+            ),
             SyncError::Graph(e) => e.into(),
             SyncError::Db(e) => Self::Sqlx(e),
             SyncError::Internal(e) => Self::Anyhow(e),

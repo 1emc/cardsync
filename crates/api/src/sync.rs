@@ -37,6 +37,11 @@ pub enum SyncError {
     NotConfigured,
     #[error("sync already running for this tenant")]
     AlreadyRunning,
+    /// The tenant is linked to a different Microsoft directory than the one
+    /// the configured (global) credentials sign in to. Syncing would copy
+    /// another organization's directory into this tenant.
+    #[error("tenant is linked to a different microsoft tenant than the configured credentials")]
+    DirectoryMismatch,
     #[error(transparent)]
     Graph(#[from] GraphError),
     #[error(transparent)]
@@ -52,6 +57,7 @@ impl SyncError {
             Self::TenantNotFound => "tenant_not_found",
             Self::NotConfigured => "graph_not_configured",
             Self::AlreadyRunning => "sync_already_running",
+            Self::DirectoryMismatch => "microsoft_tenant_mismatch",
             Self::Graph(e) => e.log_code(),
             Self::Db(_) => "database_error",
             Self::Internal(_) => "internal_error",
@@ -62,7 +68,10 @@ impl SyncError {
     /// is not a failed sync run (nothing was attempted).
     fn recorded_message(&self) -> Option<String> {
         match self {
-            Self::TenantNotFound | Self::NotConfigured | Self::AlreadyRunning => None,
+            Self::TenantNotFound
+            | Self::NotConfigured
+            | Self::AlreadyRunning
+            | Self::DirectoryMismatch => None,
             Self::Graph(e) if e.is_upstream() => Some(e.user_message()),
             Self::Graph(_) | Self::Db(_) | Self::Internal(_) => {
                 Some(INTERNAL_ERROR_MESSAGE.to_string())
@@ -142,13 +151,14 @@ impl Drop for SyncLock {
 /// Returns `SyncError::AlreadyRunning` immediately if another sync of this
 /// tenant holds the lock (in this or another server process).
 pub async fn run_tenant_sync(state: &AppState, tenant_id: Uuid) -> Result<SyncOutcome, SyncError> {
-    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM tenants WHERE id=$1")
-        .bind(tenant_id)
-        .fetch_optional(&state.db)
-        .await?;
-    if exists.is_none() {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT microsoft_tenant_id FROM tenants WHERE id=$1")
+            .bind(tenant_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((linked_directory,)) = row else {
         return Err(SyncError::TenantNotFound);
-    }
+    };
     let cfg = &state.config;
     let (Some(ms_tenant), Some(client_id), Some(secret)) = (
         &cfg.microsoft_tenant_id,
@@ -157,6 +167,9 @@ pub async fn run_tenant_sync(state: &AppState, tenant_id: Uuid) -> Result<SyncOu
     ) else {
         return Err(SyncError::NotConfigured);
     };
+    if !directory_matches(linked_directory.as_deref(), ms_tenant) {
+        return Err(SyncError::DirectoryMismatch);
+    }
     let creds = graph::auth::ClientCredentials {
         tenant_id: ms_tenant.as_str(),
         client_id: client_id.as_str(),
@@ -178,6 +191,16 @@ pub async fn run_tenant_sync(state: &AppState, tenant_id: Uuid) -> Result<SyncOu
     }
     lock.release().await;
     result
+}
+
+/// The Microsoft credentials are global, so a tenant that is explicitly
+/// linked to a Microsoft directory may only be synced with credentials for
+/// that same directory. Tenants without a link keep the previous behavior.
+fn directory_matches(linked: Option<&str>, configured: &str) -> bool {
+    match linked.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(linked) => linked.eq_ignore_ascii_case(configured.trim()),
+    }
 }
 
 async fn fetch_and_store(
@@ -351,6 +374,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_link_must_match_configured_credentials() {
+        let cfg = "11111111-2222-3333-4444-555555555555";
+        assert!(directory_matches(None, cfg));
+        assert!(directory_matches(Some("  "), cfg));
+        assert!(directory_matches(
+            Some("11111111-2222-3333-4444-555555555555"),
+            cfg
+        ));
+        assert!(directory_matches(
+            Some(" 11111111-2222-3333-4444-555555555555 "),
+            &cfg.to_uppercase()
+        ));
+        assert!(!directory_matches(
+            Some("99999999-2222-3333-4444-555555555555"),
+            cfg
+        ));
+        assert!(!directory_matches(Some("contoso.onmicrosoft.com"), cfg));
+    }
+
+    #[test]
     fn upstream_failures_record_the_fixed_user_message() {
         let err = SyncError::Graph(GraphError::AccessDenied);
         assert_eq!(
@@ -380,6 +423,7 @@ mod tests {
             SyncError::TenantNotFound,
             SyncError::NotConfigured,
             SyncError::AlreadyRunning,
+            SyncError::DirectoryMismatch,
         ] {
             assert!(err.recorded_message().is_none());
         }

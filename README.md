@@ -375,6 +375,7 @@ HTTP `502` und einem konkreten Hinweis, z. B.:
 | `the client secret is invalid` (AADSTS7000215) | Falscher Wert in `MICROSOFT_CLIENT_SECRET` – oft wurde die Secret-**ID** statt des Secret-**Werts** kopiert |
 | `the client secret has expired` (AADSTS7000222) | Neues Secret in der App Registration anlegen |
 | `the tenant was not found` (AADSTS90002/900023) | `MICROSOFT_TENANT_ID` prüfen |
+| `409` `this tenant is linked to a different Microsoft tenant …` | `microsoft_tenant_id` des Tenants passt nicht zu `MICROSOFT_TENANT_ID`; per `PATCH` korrigieren oder auf `null` setzen |
 | `not a valid application ID` / `application was not found` | `MICROSOFT_CLIENT_ID` prüfen |
 | `Microsoft Graph denied access` | Application Permission `User.Read.All` und Admin Consent fehlen |
 | `blocked by a Conditional Access policy` | Eine Richtlinie im Tenant blockiert die App |
@@ -385,7 +386,8 @@ galcard mit HTTP `409` und `sync already running for this tenant` – einfach et
 erneut ausführen.
 
 5. **Regelmäßigen Sync einschalten** (optional). galcard synchronisiert dann im
-   Hintergrund alle Tenants, bei denen `microsoft_tenant_id` gesetzt ist, nacheinander
+   Hintergrund alle Tenants, deren `microsoft_tenant_id` mit `MICROSOFT_TENANT_ID`
+   übereinstimmt, nacheinander
    im angegebenen Abstand (in Minuten, mindestens `5`; leer oder `0` = aus). Der erste
    Lauf startet etwa 30 Sekunden nach dem Start von galcard. Dieser Block setzt
    60 Minuten und startet galcard neu:
@@ -415,8 +417,11 @@ curl -sS --fail-with-body -X PATCH "$BASE/admin/tenants/${TENANT_ID:?zuerst den 
    demselben Endpunkt lässt sich auch `display_name` ändern.
 
    > Die Microsoft-Zugangsdaten (`MICROSOFT_*`) gelten derzeit für die ganze
-   > Installation. `microsoft_tenant_id` dient im Moment nur als Schalter für den
-   > automatischen Sync; abgefragt wird immer der Tenant aus `MICROSOFT_TENANT_ID`.
+   > Installation; abgefragt wird immer der Tenant aus `MICROSOFT_TENANT_ID`. Damit
+   > nie das Verzeichnis einer fremden Organisation in einen Tenant kopiert wird,
+   > synchronisiert galcard nur Tenants ohne `microsoft_tenant_id` (nur manuell) oder
+   > mit genau dieser ID. Ist ein Tenant mit einer anderen ID verknüpft, lehnt der
+   > Sync mit HTTP `409` ab, und der automatische Sync überspringt ihn.
 
 6. **Status abfragen.** Zeigt, wann der letzte Sync erfolgreich war, wann und warum
    der letzte fehlgeschlagen ist (gleiche Meldungen wie in der Tabelle oben) und ob
@@ -642,7 +647,7 @@ Alle Secrets kommen aus Umgebungsvariablen:
 | `MICROSOFT_TENANT_ID` | für Sync | Entra Tenant ID |
 | `MICROSOFT_CLIENT_ID` | für Sync | Application (Client) ID der App Registration |
 | `MICROSOFT_CLIENT_SECRET` | für Sync | Client Secret der App Registration |
-| `SYNC_INTERVAL_MINUTES` | nein | Abstand des automatischen Syncs in Minuten (`5` bis `10080`). Leer oder `0` = aus (Standard). Synchronisiert alle Tenants mit `microsoft_tenant_id`; braucht alle drei `MICROSOFT_*`-Werte |
+| `SYNC_INTERVAL_MINUTES` | nein | Abstand des automatischen Syncs in Minuten (`5` bis `10080`). Leer oder `0` = aus (Standard). Synchronisiert alle Tenants, deren `microsoft_tenant_id` gleich `MICROSOFT_TENANT_ID` ist; braucht alle drei `MICROSOFT_*`-Werte |
 | `GALCARD_DOMAIN` | für HTTPS | Domain für Caddy (`--profile https`) |
 | `BIND_ADDR` | nein | Listen-Adresse, Standard `127.0.0.1:3000` |
 | `PUBLIC_BASE_URL` | nein | Öffentliche Basis-URL, Standard `http://localhost:3000` |

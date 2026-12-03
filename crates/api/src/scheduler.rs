@@ -1,5 +1,5 @@
-//! Background scheduler: periodically syncs every tenant that has a
-//! `microsoft_tenant_id`, one tenant after the other.
+//! Background scheduler: periodically syncs every tenant whose
+//! `microsoft_tenant_id` equals `MICROSOFT_TENANT_ID`, one after the other.
 //!
 //! It reuses [`crate::sync::run_tenant_sync`], so it shares the per-tenant
 //! lock with the admin endpoint (a tenant that is already being synced is
@@ -58,9 +58,18 @@ async fn stopped(mut shutdown: watch::Receiver<bool>) {
 /// Runs one round over all opted-in tenants. Returns `false` if it was
 /// interrupted by shutdown.
 async fn run_all(state: &AppState, shutdown: &watch::Receiver<bool>) -> bool {
+    // Credentials are global (MICROSOFT_*), so only tenants linked to exactly
+    // that Microsoft directory may be synced; anything else would copy one
+    // organization's directory into another tenant.
+    let configured = state
+        .config
+        .microsoft_tenant_id
+        .as_deref()
+        .unwrap_or_default();
     let tenants: Vec<(Uuid,)> = match sqlx::query_as(
-        "SELECT id FROM tenants WHERE microsoft_tenant_id IS NOT NULL AND btrim(microsoft_tenant_id) <> '' ORDER BY created_at",
+        "SELECT id FROM tenants WHERE lower(btrim(microsoft_tenant_id)) = lower(btrim($1)) AND btrim($1) <> '' ORDER BY created_at",
     )
+    .bind(configured)
     .fetch_all(&state.db)
     .await
     {
