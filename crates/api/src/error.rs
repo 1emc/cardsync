@@ -17,6 +17,10 @@ pub enum ApiError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// Failure at Microsoft or in the tenant's Microsoft configuration.
+    /// The message is a fixed text from `graph::error`, never upstream content.
+    #[error("upstream: {0}")]
+    Upstream(String),
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
@@ -42,6 +46,7 @@ impl IntoResponse for ApiError {
             // Validation messages are safe to surface and help admins debug bad requests.
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None),
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg, None),
+            Self::Upstream(msg) => (StatusCode::BAD_GATEWAY, msg, None),
             // Internal errors stay generic so we never leak SQL or upstream details.
             Self::Sqlx(_) | Self::Anyhow(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -58,6 +63,15 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+impl From<graph::error::GraphError> for ApiError {
+    fn from(err: graph::error::GraphError) -> Self {
+        match err {
+            graph::error::GraphError::Other(inner) => Self::Anyhow(inner),
+            upstream => Self::Upstream(upstream.user_message()),
+        }
+    }
+}
 
 /// Translates constraint violations from an INSERT into client errors with a
 /// fixed, caller-supplied message: unique violations become `409 Conflict`,
@@ -79,6 +93,29 @@ mod tests {
     fn conflict_maps_to_409_with_message() {
         let response = ApiError::Conflict("username already exists".into()).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn graph_config_errors_map_to_502_with_actionable_message() {
+        let err: ApiError = graph::error::classify_token_error(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"invalid_client","error_codes":[7000215]}"#,
+        )
+        .into();
+        let ApiError::Upstream(msg) = &err else {
+            panic!("expected upstream error, got {err:?}");
+        };
+        assert!(msg.contains("client secret is invalid"));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn graph_internal_errors_stay_500() {
+        let err: ApiError = graph::error::GraphError::Other(anyhow::anyhow!("bad nextLink")).into();
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

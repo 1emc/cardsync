@@ -365,7 +365,18 @@ fi
 ```
 
 Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users"}`.
-Bei einem Fehler steht der Grund im Feld `error`.
+Bei einem Fehler steht der Grund im Feld `error`. Probleme bei Microsoft meldet galcard mit
+HTTP `502` und einem konkreten Hinweis, z. B.:
+
+| Meldung (Auszug) | Bedeutung |
+|---|---|
+| `the client secret is invalid` (AADSTS7000215) | Falscher Wert in `MICROSOFT_CLIENT_SECRET` – oft wurde die Secret-**ID** statt des Secret-**Werts** kopiert |
+| `the client secret has expired` (AADSTS7000222) | Neues Secret in der App Registration anlegen |
+| `the tenant was not found` (AADSTS90002/900023) | `MICROSOFT_TENANT_ID` prüfen |
+| `not a valid application ID` / `application was not found` | `MICROSOFT_CLIENT_ID` prüfen |
+| `Microsoft Graph denied access` | Application Permission `User.Read.All` und Admin Consent fehlen |
+| `blocked by a Conditional Access policy` | Eine Richtlinie im Tenant blockiert die App |
+| `throttling requests` / `unreachable or unavailable` | Später erneut versuchen |
 
 > Die Synchronisation läuft im MVP nur, wenn du diesen Befehl aufrufst. Für einen
 > regelmäßigen Abgleich kannst du ihn z. B. per `cron` ausführen.
@@ -494,7 +505,8 @@ sudo docker compose --profile api --profile https down -v
 | `TENANT_ID: zuerst den Tenant-Block ausführen` | Den Tenant-Block aus A5 im selben Terminal ausführen. Shell-Variablen gehen in einem neuen Terminal verloren. |
 | Sync meldet `Microsoft Graph credentials are not configured` | In `.env` fehlt mindestens einer der drei `MICROSOFT_*`-Werte. Ergänzen und `sudo docker compose --profile api up -d` ausführen. |
 | Datenbank-Login schlägt nach Änderung von `POSTGRES_PASSWORD` fehl | Das Passwort wird nur beim allerersten Start übernommen. Alten Wert in `.env` wiederherstellen. |
-| Sync liefert `500 Internal Server Error` | Microsoft-Zugangsdaten in `.env`, `User.Read.All` und Admin Consent prüfen; Details: `sudo docker compose --profile api logs api` |
+| Sync liefert `502` mit „Microsoft sign-in failed …“ oder „Microsoft Graph …“ | Die Meldung nennt die Ursache, siehe Tabelle in [A6](#a6-microsoft-365-anbinden-optional). Nach Änderungen an `.env`: `sudo docker compose --profile api up -d` |
+| Sync liefert `500 Internal Server Error` | Unerwarteter interner Fehler; Details im Log: `sudo docker compose --profile api logs api` |
 | Caddy bekommt kein Zertifikat | DNS-Eintrag und offene Ports 80/443 prüfen: `sudo docker compose --profile https logs caddy` |
 
 ### B: Lokale Entwicklung mit Rust
