@@ -19,3 +19,10 @@ galcard-backup-*.sql
 *.swp
 *~
 .DS_Store
+
+# Local deployment overrides (own TLS certificate, see README A7)
+certs/
+Caddyfile.local
+docker-compose.override.yml
+*.pfx
+*.p12
