@@ -24,7 +24,7 @@ iOS Kontakte App
 - read-only CardDAV
 - not production ready yet
 - kein Admin-Portal, kein Billing, kein LDAP, keine Kontaktfotos
-- CardDAV-Discovery (`/.well-known/carddav`, Principal, Address-Book-Home) und Sync sind implementiert und automatisiert getestet (nachgestellte iOS-Request-Folge, `vdirsyncer`); auf einem echten iPhone/iPad ist die Kompatibilität noch nicht verifiziert
+- CardDAV-Discovery (`/.well-known/carddav`, Principal, Address-Book-Home) und Sync sind automatisiert getestet (nachgestellte iOS-Request-Folge, `vdirsyncer`) und **auf einem echten iPhone mit iOS 27.3 verifiziert**: Einrichtung nur mit Servername, Benutzer und E-Mail-Kontakte aus Microsoft 365, Änderungen per Sync
 
 ## Architektur
 
@@ -584,6 +584,99 @@ for i in $(seq 1 30); do curl -fs "https://$(grep '^GALCARD_DOMAIN=' .env | cut 
 > Ab jetzt bei allen `docker compose`-Befehlen `--profile api --profile https`
 > angeben, damit Caddy mitläuft.
 
+##### Eigenes Zertifikat (PFX) statt Let's Encrypt
+
+Für interne Test- oder Kundenumgebungen, die aus dem Internet nicht erreichbar sind, kann
+Caddy ein vorhandenes Zertifikat verwenden. Die Dateien im Repository bleiben unverändert:
+du legst einen eigenen Caddyfile und eine `docker-compose.override.yml` daneben (Docker
+Compose liest sie automatisch, `git pull` stört sich nicht daran; beide stehen in
+`.gitignore`). Die Blöcke erwarten die PFX-Datei unter `~/galcard.pfx` und
+`GALCARD_DOMAIN` in `.env`. Port 80 muss dann nicht aus dem Internet erreichbar sein.
+
+PFX in Zertifikat (mit Zwischenzertifikaten) und Schlüssel zerlegen – `openssl` fragt
+nach dem PFX-Passwort. Bei `unsupported`/`RC2`-Fehlern (altes PFX-Format) jeden
+`openssl pkcs12`-Befehl zusätzlich mit `-legacy` ausführen:
+
+```bash
+cd ~/cardsync && mkdir -p certs && chmod 700 certs
+```
+
+```bash
+openssl pkcs12 -in ~/galcard.pfx -clcerts -nokeys -out certs/cert-only.pem \
+&& openssl pkcs12 -in ~/galcard.pfx -cacerts -nokeys -out certs/chain.pem \
+&& openssl pkcs12 -in ~/galcard.pfx -nocerts -nodes -out certs/key.pem \
+&& cat certs/cert-only.pem certs/chain.pem > certs/fullchain.pem \
+&& chmod 600 certs/*.pem && ls -l certs
+```
+
+Prüfen, ob Domain, Laufzeit und Schlüssel passen (die Domain muss unter
+`subjectAltName` stehen, direkt oder per Wildcard):
+
+```bash
+DOMAIN="$(grep '^GALCARD_DOMAIN=' .env | cut -d= -f2-)"; echo "Domain: ${DOMAIN:?GALCARD_DOMAIN fehlt in .env}"
+```
+
+```bash
+openssl x509 -in certs/cert-only.pem -noout -subject -enddate -ext subjectAltName
+```
+
+```bash
+[ "$(openssl x509 -in certs/cert-only.pem -noout -pubkey)" = "$(openssl pkey -in certs/key.pem -pubout)" ] && echo "Schlüssel passt" || echo "FEHLER: Schlüssel passt nicht zum Zertifikat"
+```
+
+Eigenen Caddyfile und Compose-Override anlegen:
+
+```bash
+cat > Caddyfile.local <<'CADDY'
+{$GALCARD_DOMAIN} {
+	tls /certs/fullchain.pem /certs/key.pem
+	encode gzip
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy api:3000
+}
+CADDY
+```
+
+```bash
+cat > docker-compose.override.yml <<'OVERRIDE'
+services:
+  caddy:
+    volumes:
+      - ./Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+OVERRIDE
+```
+
+`PUBLIC_BASE_URL` auf die HTTPS-Adresse setzen (`TRUST_FORWARDED_FOR=true` wie oben) und starten:
+
+```bash
+grep -q '^PUBLIC_BASE_URL=' .env && sed -i "s|^PUBLIC_BASE_URL=.*|PUBLIC_BASE_URL=https://$DOMAIN|" .env || echo "PUBLIC_BASE_URL=https://$DOMAIN" >> .env
+```
+
+```bash
+sudo docker compose --profile api --profile https up -d && sudo docker compose logs caddy --tail 30
+```
+
+Vom Server aus prüfen (umgeht DNS; erwartet `{"status":"ok"}`, danach `301` auf `/carddav/`):
+
+```bash
+curl -sS --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/health" && echo && curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/.well-known/carddav"
+```
+
+Damit das iPhone sich verbindet:
+
+- Die Domain muss im Netz des iPhones auf die interne IP des Servers auflösen (interner
+  DNS). Eine IP-Adresse als Server funktioniert nicht, weil sie nicht zum Zertifikat passt.
+- Stammt das Zertifikat von einer **internen CA**, deren Root-Zertifikat auf dem iPhone
+  installieren (MDM-Profil oder AirDrop/Mail) und unter **Einstellungen → Allgemein → Info →
+  Zertifikatsvertrauenseinstellungen** das volle Vertrauen einschalten. Ohne diesen Schritt
+  lehnt iOS die Verbindung ab. Bei Zertifikaten öffentlicher CAs ist nichts zu tun.
+- `certs/key.pem` ist der private Schlüssel ohne Passwort: nur auf dem Server lassen, die
+  PFX-Datei danach löschen. Bei einem neuen Zertifikat die Schritte oben wiederholen und
+  `sudo docker compose --profile api --profile https restart caddy` ausführen.
+
 #### A8. Adressbuch auf dem iPhone einrichten
 
 Auf dem iPhone/iPad: **Einstellungen → Apps → Kontakte → Accounts → Account
@@ -614,8 +707,8 @@ curl -sS -L -X PROPFIND -H "Depth: 0" -u "iphone:PASSWORT" https://carddav.examp
 ```
 
 > Hinweis: galcard ist ein MVP. Discovery und Sync sind automatisiert gegen die
-> nachgestellte Request-Folge der iOS-Kontakte-App und gegen `vdirsyncer` getestet,
-> aber noch nicht auf einem echten iPhone/iPad verifiziert (siehe [Status](#status)).
+> nachgestellte Request-Folge der iOS-Kontakte-App und gegen `vdirsyncer` getestet
+> und auf einem echten iPhone mit iOS 27.3 verifiziert (siehe [Status](#status)).
 
 #### Betrieb: Logs, Update, Backup, Deinstallation
 

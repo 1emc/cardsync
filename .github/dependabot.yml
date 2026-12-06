@@ -5,6 +5,15 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # Newer uuid releases need a newer rustc than the promised MSRV 1.85.
+      - dependency-name: uuid
+        versions: [">=1.27.0"]
+      # Next RustCrypto generation: must move together with argon2 and sha2.
+      - dependency-name: password-hash
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: hmac
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]

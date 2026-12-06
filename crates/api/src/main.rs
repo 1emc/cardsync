@@ -2,7 +2,6 @@ mod app;
 mod audit;
 mod config;
 mod error;
-mod middleware;
 mod routes;
 mod scheduler;
 mod sync;
