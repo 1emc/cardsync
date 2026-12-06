@@ -228,7 +228,7 @@ name = "carddav"
 version = "0.1.0"
 dependencies = [
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "domain",
  "password-hash",
  "quick-xml",
@@ -558,7 +558,7 @@ dependencies = [
 name = "galcard-workspace"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "carddav",
  "chrono",
  "domain",
