@@ -152,6 +152,40 @@ async fn failed_logins_are_locked_out_with_retry_after() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn status_page_for_browsers_does_not_affect_carddav() {
+    // Unreachable database: the page must say so and answer 503.
+    let url = "postgres://unused:unused@127.0.0.1:1/unused".to_string();
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy(&url)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let addr = serve(state(db, url, RateLimiter::new())).await;
+
+    blocking(move || {
+        let r = http(addr, "GET", "/", None, "");
+        assert_eq!(r.status, 503, "{}", r.body);
+        assert!(r
+            .header("Content-Type")
+            .is_some_and(|v| v.starts_with("text/html")));
+        assert!(r
+            .header("Content-Security-Policy")
+            .is_some_and(|v| v.contains("default-src 'none'")));
+        assert_eq!(r.header("Cache-Control"), Some("no-store"));
+        assert!(r.body.contains("Database not reachable"), "{}", r.body);
+        assert!(r.body.contains("<code>localhost</code>"));
+
+        let r = http(addr, "HEAD", "/", None, "");
+        assert_eq!(r.status, 503);
+
+        // CardDAV discovery at the host root is unchanged.
+        let r = http(addr, "PROPFIND", "/", None, "");
+        assert_eq!(r.status, 301);
+        assert_eq!(r.header("Location"), Some("/carddav/"));
+        assert_eq!(http(addr, "POST", "/", None, "").status, 404);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admin_api_basics() {
     let Ok(database_url) = std::env::var("GALCARD_TEST_DATABASE_URL") else {
         eprintln!("skipping: GALCARD_TEST_DATABASE_URL is not set");

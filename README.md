@@ -40,6 +40,7 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 ## Features in Version 0.1
 
 - `GET /health` (Liveness) und `GET /health/ready` (Readiness inkl. Datenbank) ohne Authentifizierung.
+- Statusseite im Browser unter `/`: zeigt, ob Dienst, Datenbank und HTTPS-Adresse passen, und wie das iPhone eingerichtet wird – ohne Mandanten-, Benutzer- oder Kontaktdaten.
 - Admin API mit statischem Bearer Token aus `ADMIN_API_TOKEN`.
 - Mandanten anlegen und auflisten.
 - CardDAV-User anlegen, deaktivieren und Passwort rotieren; Klartextpasswort wird nur einmal zurückgegeben.
@@ -860,6 +861,11 @@ Beispiel-Eintrag:
 ```
 
 ### Health und Readiness
+
+Im Browser zeigt `https://<GALCARD_DOMAIN>/` eine kurze Statusseite (Deutsch oder Englisch je nach
+Browsersprache): Dienst läuft, Datenbank erreichbar, `PUBLIC_BASE_URL` nutzt HTTPS, plus die Angaben für die
+iPhone-Einrichtung. Ist die Datenbank nicht erreichbar, antwortet die Seite mit `503`. CardDAV-Clients sind davon
+nicht betroffen – sie fragen `/` per `PROPFIND` an und werden weiter auf `/carddav/` umgeleitet.
 
 ```bash
 curl http://localhost:3000/health        # Liveness: Prozess läuft
