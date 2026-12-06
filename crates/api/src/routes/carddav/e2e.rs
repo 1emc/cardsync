@@ -430,7 +430,8 @@ async fn ios_discovery_and_sync_flow() {
         assert!(max_resp.contains("<C:address-data>BEGIN:VCARD"));
         assert!(max_resp.contains("FN:Max Mustermann"));
         assert!(max_resp.contains("VERSION:3.0"));
-        assert!(max_resp.contains("N:;;;;"));
+        // Only a display name: it goes into N so iOS shows a name (#55).
+        assert!(max_resp.contains("N:Max Mustermann;;;;"));
         assert!(max_resp.contains("<D:getetag>"));
         assert!(response_for(&r.body, &format!("http://{addr}{erika_href}"))
             .contains("FN:Erika Musterfrau"));
