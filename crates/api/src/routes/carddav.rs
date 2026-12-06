@@ -78,11 +78,18 @@ pub async fn well_known(method: Method) -> Response {
     redirect_to_root()
 }
 
-/// `/` – some clients start discovery at the host root. Only `PROPFIND` is
-/// redirected; everything else stays 404 so the root does not look like a DAV server.
-pub async fn host_root(method: Method) -> Response {
+/// `/` – some clients start discovery at the host root, so `PROPFIND` is
+/// redirected. Browsers (`GET`/`HEAD`) get the status page; everything else
+/// stays 404 so the root does not look like a DAV server.
+pub async fn host_root(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     match method.as_str() {
         "PROPFIND" => redirect_to_root(),
+        // Browsers: status page (#57). CardDAV clients never GET `/`.
+        "GET" | "HEAD" => crate::routes::status_page::handler(&state, &method, &headers).await,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
