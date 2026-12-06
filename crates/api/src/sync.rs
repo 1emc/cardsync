@@ -12,7 +12,11 @@
 
 use crate::app::AppState;
 use chrono::{DateTime, Utc};
-use graph::{error::GraphError, models::GraphUser, sync::SOURCE_GRAPH_USERS};
+use graph::{
+    error::GraphError,
+    models::GraphUser,
+    sync::{SOURCE_GRAPH_ORG_CONTACTS, SOURCE_GRAPH_USERS},
+};
 use serde::Serialize;
 use sqlx::{pool::PoolConnection, Connection, PgConnection, Postgres};
 use uuid::Uuid;
@@ -34,7 +38,26 @@ pub struct SyncOutcome {
     pub changed: usize,
     /// Contacts marked as deleted because Microsoft no longer returned them.
     pub deleted: u64,
+    /// Organizational contacts (Exchange mail contacts). `None` if they were
+    /// skipped in this run; the reason is in `org_contacts_error`.
+    pub org_contacts: Option<SourceCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_contacts_error: Option<String>,
 }
+
+/// Counters of one source in one sync run.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct SourceCounts {
+    pub synced: usize,
+    pub suppressed: usize,
+    pub created: usize,
+    pub changed: usize,
+    pub deleted: u64,
+}
+
+/// Stored for the contacts source when the app registration lacks
+/// `OrgContact.Read.All`. Users are synced regardless.
+pub const ORG_CONTACTS_ACCESS_DENIED_MESSAGE: &str = "Organizational contacts (Exchange mail contacts) were skipped: Microsoft Graph denied access. Grant the application permission OrgContact.Read.All and admin consent in the app registration to include them.";
 
 /// Upserts one contact. `updated_at` (and thereby the contact's `ETag` and
 /// the address book's ctag) only changes when a delivered field,
@@ -178,7 +201,7 @@ impl Drop for SyncLock {
     }
 }
 
-/// Syncs all Microsoft Graph users of one tenant.
+/// Syncs all Microsoft Graph users and organizational contacts of one tenant.
 ///
 /// Returns `SyncError::AlreadyRunning` immediately if another sync of this
 /// tenant holds the lock (in this or another server process).
@@ -226,6 +249,9 @@ pub async fn run_tenant_sync(state: &AppState, tenant_id: Uuid) -> Result<SyncOu
             count_contacts_created = o.created,
             count_contacts_changed = o.changed,
             count_contacts_deleted = o.deleted,
+            count_org_contacts_synced = o.org_contacts.map(|c| c.synced),
+            count_org_contacts_deleted = o.org_contacts.map(|c| c.deleted),
+            org_contacts_skipped = o.org_contacts.is_none(),
             "graph sync finished"
         ),
         Err(err) => tracing::warn!(
@@ -268,27 +294,82 @@ async fn fetch_and_store(
     // 1. Microsoft first: no transaction is open during these calls.
     let token = graph::auth::acquire_token(state.graph.http(), creds).await?;
     let users = state.graph.users_full_sync(&token).await?;
+    // Contacts are optional: a missing OrgContact.Read.All permission (or any
+    // other failure here) must not stop the user sync. Their stored contacts
+    // are left untouched in that case, never marked deleted.
+    let org_contacts = state.graph.org_contacts_full_sync(&token).await;
     drop(token);
 
     // 2. One short write transaction on the lock connection.
+    let secret = state.config.suppression_secret.expose_secret();
     let mut tx = lock.conn()?.begin().await?;
-    let outcome = store_users(
-        &mut tx,
-        state.config.suppression_secret.expose_secret(),
-        tenant_id,
-        users,
-    )
-    .await?;
+    let user_counts = store_source(&mut tx, secret, tenant_id, SOURCE_GRAPH_USERS, users).await?;
+    let (org_counts, org_error) = match org_contacts {
+        Ok(contacts) => {
+            let entries = contacts
+                .into_iter()
+                .map(graph::models::GraphOrgContact::into_directory_entry)
+                .collect();
+            let counts = store_source(
+                &mut tx,
+                secret,
+                tenant_id,
+                SOURCE_GRAPH_ORG_CONTACTS,
+                entries,
+            )
+            .await?;
+            (Some(counts), None)
+        }
+        Err(e) => {
+            tracing::warn!(
+                tenant_id=%tenant_id,
+                source = SOURCE_GRAPH_ORG_CONTACTS,
+                error_code = e.log_code(),
+                "organizational contacts skipped"
+            );
+            let message = org_contacts_error_message(&e);
+            sqlx::query(RECORD_FAILURE_SQL)
+                .bind(tenant_id)
+                .bind(SOURCE_GRAPH_ORG_CONTACTS)
+                .bind(&message)
+                .execute(&mut *tx)
+                .await?;
+            (None, Some(message))
+        }
+    };
     tx.commit().await?;
-    Ok(outcome)
+    Ok(SyncOutcome {
+        synced: user_counts.synced,
+        suppressed: user_counts.suppressed,
+        source: SOURCE_GRAPH_USERS,
+        created: user_counts.created,
+        changed: user_counts.changed,
+        deleted: user_counts.deleted,
+        org_contacts: org_counts,
+        org_contacts_error: org_error,
+    })
 }
 
-async fn store_users(
+/// Safe, fixed text for a failed contacts fetch (never upstream content).
+fn org_contacts_error_message(e: &GraphError) -> String {
+    match e {
+        GraphError::AccessDenied => ORG_CONTACTS_ACCESS_DENIED_MESSAGE.to_string(),
+        e if e.is_upstream() => {
+            format!("Organizational contacts were skipped: {}", e.user_message())
+        }
+        _ => format!("Organizational contacts were skipped: {INTERNAL_ERROR_MESSAGE}"),
+    }
+}
+
+/// Upserts all entries of one source, marks that source's entries that were
+/// not delivered as deleted and records the success in `sync_state`.
+async fn store_source(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     suppression_secret: &str,
     tenant_id: Uuid,
+    source: &'static str,
     users: Vec<GraphUser>,
-) -> Result<SyncOutcome, SyncError> {
+) -> Result<SourceCounts, SyncError> {
     // now() is the transaction start time; every row touched below gets
     // last_seen_at = now(), so anything older was not seen in this run.
     let (sync_started_at,): (DateTime<Utc>,) =
@@ -313,7 +394,7 @@ async fn store_users(
         let (inserted, row_changed): (bool, bool) = sqlx::query_as(UPSERT_CONTACT_SQL)
             .bind(id)
             .bind(tenant_id)
-            .bind(SOURCE_GRAPH_USERS)
+            .bind(source)
             .bind(u.id)
             .bind(u.display_name)
             .bind(u.given_name)
@@ -338,20 +419,19 @@ async fn store_users(
     }
     let deleted = sqlx::query(MARK_DELETED_SQL)
         .bind(tenant_id)
-        .bind(SOURCE_GRAPH_USERS)
+        .bind(source)
         .bind(sync_started_at)
         .execute(&mut **tx)
         .await?
         .rows_affected();
     sqlx::query("INSERT INTO sync_state (tenant_id, source, last_success_at) VALUES ($1,$2,now()) ON CONFLICT (tenant_id, source) DO UPDATE SET last_success_at=now(), last_error_at=NULL, last_error_message=NULL")
         .bind(tenant_id)
-        .bind(SOURCE_GRAPH_USERS)
+        .bind(source)
         .execute(&mut **tx)
         .await?;
-    Ok(SyncOutcome {
+    Ok(SourceCounts {
         synced,
         suppressed,
-        source: SOURCE_GRAPH_USERS,
         created,
         changed,
         deleted,
@@ -395,8 +475,10 @@ fn log_failure(tenant_id: Uuid, err: &SyncError) {
     }
 }
 
+const RECORD_FAILURE_SQL: &str = "INSERT INTO sync_state (tenant_id, source, last_error_at, last_error_message) VALUES ($1,$2,now(),$3) ON CONFLICT (tenant_id, source) DO UPDATE SET last_error_at=now(), last_error_message=EXCLUDED.last_error_message";
+
 async fn record_failure(db: &sqlx::PgPool, tenant_id: Uuid, message: &str) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO sync_state (tenant_id, source, last_error_at, last_error_message) VALUES ($1,$2,now(),$3) ON CONFLICT (tenant_id, source) DO UPDATE SET last_error_at=now(), last_error_message=EXCLUDED.last_error_message")
+    sqlx::query(RECORD_FAILURE_SQL)
         .bind(tenant_id)
         .bind(SOURCE_GRAPH_USERS)
         .bind(message)
@@ -425,6 +507,7 @@ pub async fn tenant_status(
         "WITH sources AS (
              SELECT source FROM sync_state WHERE tenant_id = $1
              UNION SELECT $2::text
+             UNION SELECT $3::text
          )
          SELECT s.source,
                 EXISTS (
@@ -433,7 +516,9 @@ pub async fn tenant_status(
                       AND l.granted
                       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
                       AND l.classid = hashtext($1::text)::oid
-                      AND l.objid = hashtext(s.source)::oid
+                      -- One lock (keyed on the users source) covers the
+                      -- whole run, i.e. all sources of the tenant.
+                      AND l.objid = hashtext($2::text)::oid
                       AND l.objsubid = 2
                 ) AS running,
                 st.last_success_at, st.last_error_at, st.last_error_message
@@ -443,6 +528,7 @@ pub async fn tenant_status(
     )
     .bind(tenant_id)
     .bind(SOURCE_GRAPH_USERS)
+    .bind(SOURCE_GRAPH_ORG_CONTACTS)
     .fetch_all(db)
     .await
 }
@@ -450,6 +536,23 @@ pub async fn tenant_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_org_contact_permission_gets_actionable_message() {
+        let msg = org_contacts_error_message(&GraphError::AccessDenied);
+        assert!(msg.contains("OrgContact.Read.All"));
+        assert!(msg.contains("skipped"));
+    }
+
+    #[test]
+    fn org_contact_internal_errors_do_not_leak_details() {
+        let secret_detail = "max.mustermann@example.org";
+        let msg = org_contacts_error_message(&GraphError::Other(anyhow::anyhow!(secret_detail)));
+        assert!(!msg.contains(secret_detail));
+        assert!(msg.contains(INTERNAL_ERROR_MESSAGE));
+        let msg = org_contacts_error_message(&GraphError::Throttled);
+        assert!(msg.starts_with("Organizational contacts were skipped: "));
+    }
 
     /// Runs the real upsert/delete SQL against a real database to check that
     /// an unchanged sync keeps `updated_at` (the `ETag`) stable. Needs a throwaway

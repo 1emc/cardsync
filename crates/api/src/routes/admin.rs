@@ -594,6 +594,8 @@ pub async fn sync_tenant(
                 "created": o.created,
                 "changed": o.changed,
                 "deleted": o.deleted,
+                "org_contacts": o.org_contacts,
+                "org_contacts_skipped": o.org_contacts.is_none(),
             }),
         ),
         Err(e) => audit_entry(

@@ -93,7 +93,7 @@ pub fn classify_graph_status(status: StatusCode) -> GraphError {
         StatusCode::UNAUTHORIZED => GraphError::TokenRejected,
         StatusCode::TOO_MANY_REQUESTS => GraphError::Throttled,
         s if s.is_server_error() => GraphError::Unavailable,
-        s => GraphError::Other(anyhow::anyhow!("graph users returned {s}")),
+        s => GraphError::Other(anyhow::anyhow!("graph returned {s}")),
     }
 }
 
