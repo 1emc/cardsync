@@ -47,6 +47,8 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Testkontakte anlegen.
 - Microsoft Graph Full Sync über Client Credentials, wenn `MICROSOFT_*` gesetzt ist – manuell per Admin API
   oder regelmäßig im Hintergrund (`SYNC_INTERVAL_MINUTES`), mit Statusabfrage und gespeicherter Fehlerursache.
+- Quellen: Entra-Benutzer und **Organisationskontakte** (Exchange-Online-E-Mail-Kontakte, Graph `orgContact`).
+  Kontakte werden nur synchronisiert, wenn die App die Berechtigung `OrgContact.Read.All` hat.
 - PostgreSQL-Migrationen für Tenants, Connections, Contacts, CardDAV Users, Sync State, Suppression und Audit Log.
 - Read-only CardDAV mit `OPTIONS`, `PROPFIND`, `REPORT` (`addressbook-multiget`, `addressbook-query`), `GET`/`HEAD`.
 - CardDAV-Discovery nach RFC 6764/6352: `/.well-known/carddav`, `current-user-principal`, `addressbook-home-set`, `CS:getctag`.
@@ -60,6 +62,9 @@ Das Repository ist als Rust Workspace getrennt nach Verantwortlichkeiten aufgeba
 - Der Graph Request nutzt `$select` und beschränkt sich auf die im MVP benötigten Felder.
 - Mobilnummern können gespeichert werden, werden im MVP aber standardmäßig nicht in vCards ausgegeben.
 - Suppressed und gelöschte Kontakte werden nicht über CardDAV ausgeliefert.
+- Organisationskontakte (E-Mail-Kontakte) werden nur gelesen, wenn `OrgContact.Read.All` erteilt ist – ohne diese
+  Berechtigung bleiben sie außen vor. Graph liefert für Kontakte nicht, ob sie in Exchange aus der Adressliste
+  ausgeblendet sind (`HiddenFromAddressListsEnabled`); solche Kontakte per Suppression ausschließen.
 - Gastkonten (B2B, `userType` = `Guest`) und deaktivierte Konten werden nicht synchronisiert. Bereits übernommene Gäste werden beim nächsten Sync automatisch als gelöscht markiert und nicht mehr ausgeliefert.
 - Logs dürfen keine Namen, E-Mail-Adressen, Telefonnummern, Tokens, Authorization Header, Graph Response Bodies oder vCards enthalten.
 - Suppression speichert nur HMAC-SHA256 mit serverseitigem Secret/Pepper. Das ist Pseudonymisierung, keine vollständige Anonymisierung.
@@ -75,7 +80,7 @@ Für Microsoft 365 Sync wird eine Microsoft Entra App Registration benötigt. F�
 3. Single Tenant oder Multi Tenant je nach Testszenario wählen.
 4. Client Secret erzeugen.
 5. API Permissions hinzufügen.
-6. Application Permission `User.Read.All` hinzufügen.
+6. Application Permission `User.Read.All` hinzufügen, optional `OrgContact.Read.All` für E-Mail-Kontakte.
 7. Admin Consent erteilen.
 8. Tenant ID, Client ID und Client Secret in `.env` eintragen.
 
@@ -85,6 +90,7 @@ MVP:
 
 ```text
 User.Read.All
+OrgContact.Read.All   (optional: Exchange-E-Mail-Kontakte)
 ```
 
 Optional später:
@@ -96,6 +102,8 @@ Directory.Read.All
 ```
 
 - `User.Read.All`: Benutzerprofile lesen; für den MVP ausreichend.
+- `OrgContact.Read.All`: Organisationskontakte lesen (E-Mail-Kontakte aus Exchange Online, Entra „Kontakte“).
+  Optional: Fehlt sie, synchronisiert galcard nur Benutzer und meldet den Grund im Sync-Status.
 - `Group.Read.All`: Gruppen und Mitgliedschaften für spätere Filter.
 - `Contacts.Read`: Outlook/Exchange-Kontakte, falls später relevant.
 - `Directory.Read.All`: deutlich weitreichender und sollte vermieden werden, solange `User.Read.All` ausreicht.
@@ -383,7 +391,9 @@ curl -sS --fail-with-body -X REPORT -u "$CARDDAV_USER:${CARDDAV_PASSWORD:?zuerst
 
 1. App Registration in Microsoft Entra anlegen, wie im Abschnitt
    [Microsoft App Registration](#microsoft-app-registration-und-externe-anforderungen)
-   beschrieben (Application Permission `User.Read.All` plus Admin Consent).
+   beschrieben (Application Permission `User.Read.All` plus Admin Consent). Sollen auch
+   E-Mail-Kontakte aus Exchange Online im Adressbuch erscheinen, zusätzlich
+   `OrgContact.Read.All` hinzufügen und erneut Admin Consent erteilen.
 2. **Alle drei** Werte in `.env` eintragen (nur die Tenant ID reicht nicht) – **ersetze die Platzhalter** in diesem Block
    durch deine Werte, bevor du ihn ausführst:
 
@@ -413,7 +423,11 @@ else
 fi
 ```
 
-Erfolgreich sieht die Antwort so aus: `{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users", "created": 42, "changed": 0, "deleted": 0}`.
+Erfolgreich sieht die Antwort so aus:
+`{"synced": 42, "suppressed": 0, "source": "microsoft_graph_users", "created": 42, "changed": 0, "deleted": 0, "org_contacts": {"synced": 3, "suppressed": 0, "created": 3, "changed": 0, "deleted": 0}}`.
+Die Felder oben zählen die Benutzer, `org_contacts` die E-Mail-Kontakte. Fehlt `OrgContact.Read.All`,
+steht dort `"org_contacts": null` und `org_contacts_error` nennt den Grund – die Benutzer werden trotzdem
+synchronisiert, bereits übernommene Kontakte bleiben dann unverändert.
 `synced` zählt nur aktivierte Konten des Tenants. `created`/`changed`/`deleted` zählen neue,
 geänderte und als gelöscht markierte Kontakte. Unveränderte Kontakte behalten ihr ETag, sodass
 iPhones nach einem Sync nur Änderungen neu laden. **Gastkonten (B2B-Gäste, `userType` = `Guest`)
@@ -431,6 +445,7 @@ HTTP `502` und einem konkreten Hinweis, z. B.:
 | `409` `this tenant is linked to a different Microsoft tenant …` | `microsoft_tenant_id` des Tenants passt nicht zu `MICROSOFT_TENANT_ID`; per `PATCH` korrigieren oder auf `null` setzen |
 | `not a valid application ID` / `application was not found` | `MICROSOFT_CLIENT_ID` prüfen |
 | `Microsoft Graph denied access` | Application Permission `User.Read.All` und Admin Consent fehlen |
+| `org_contacts_error`: `… OrgContact.Read.All …` | E-Mail-Kontakte übersprungen (Benutzer laufen normal). Nur nötig, wenn Kontakte gewünscht sind: Permission `OrgContact.Read.All` hinzufügen und Admin Consent erteilen |
 | `blocked by a Conditional Access policy` | Eine Richtlinie im Tenant blockiert die App |
 | `throttling requests` / `unreachable or unavailable` | Später erneut versuchen |
 
@@ -490,6 +505,13 @@ curl -sS --fail-with-body "$BASE/admin/tenants/${TENANT_ID:?zuerst den Sync-Bloc
 {
   "tenant_id": "…",
   "sources": [
+    {
+      "source": "microsoft_graph_org_contacts",
+      "running": false,
+      "last_success_at": "2026-01-01T08:00:02Z",
+      "last_error_at": null,
+      "last_error_message": null
+    },
     {
       "source": "microsoft_graph_users",
       "running": false,
