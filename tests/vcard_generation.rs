@@ -133,3 +133,24 @@ fn etag_changes_with_update_and_options() {
         )
     );
 }
+
+#[test]
+fn display_name_fills_n_when_first_and_last_name_are_missing() {
+    // Entra service or shared accounts often have only a display name; iOS
+    // shows the name from N, so it must not be empty.
+    let mut c = contact();
+    c.display_name = Some("Service, Konto".into());
+    c.given_name = None;
+    c.surname = Some("  ".into());
+    let v = vcard::build_vcard(&c, &vcard::VcardOptions::default());
+    assert!(v.contains("\r\nFN:Service\\, Konto\r\n"));
+    assert!(v.contains("\r\nN:Service\\, Konto;;;;\r\n"));
+}
+
+#[test]
+fn n_keeps_real_names_when_present() {
+    let mut c = contact();
+    c.given_name = None;
+    let v = vcard::build_vcard(&c, &vcard::VcardOptions::default());
+    assert!(v.contains("\r\nN:Mustermann;;;;\r\n"));
+}

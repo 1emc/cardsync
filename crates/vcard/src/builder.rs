@@ -14,7 +14,7 @@ pub const VCARD_VERSION: &str = "3.0";
 /// Bumped whenever the generated representation changes, so that the entity tags
 /// (and with them the collection ctag) change and clients download the new
 /// format even if the contact itself did not change.
-const FORMAT_REVISION: &[u8] = b"vcard-3.0/r1";
+const FORMAT_REVISION: &[u8] = b"vcard-3.0/r2";
 
 #[derive(Debug, Clone, Default)]
 pub struct VcardOptions {
@@ -41,16 +41,17 @@ pub fn build_vcard(contact: &Contact, options: &VcardOptions) -> String {
         .unwrap_or_default();
     lines.push(format!("FN:{}", escape_text(&fn_value)));
     // N: family; given; additional; prefixes; suffixes
-    lines.push(format!(
-        "N:{}",
-        structured(&[
-            contact.surname.as_deref().unwrap_or_default(),
-            contact.given_name.as_deref().unwrap_or_default(),
-            "",
-            "",
-            "",
-        ])
-    ));
+    // iOS Contacts builds the shown name from N and ignores FN. Entra accounts
+    // without first and last name (service or shared accounts) would show up
+    // without any name, so FN goes into the family component in that case.
+    let surname = contact.surname.as_deref().unwrap_or_default();
+    let given = contact.given_name.as_deref().unwrap_or_default();
+    let (family, given) = if surname.trim().is_empty() && given.trim().is_empty() {
+        (fn_value.as_str(), "")
+    } else {
+        (surname, given)
+    };
+    lines.push(format!("N:{}", structured(&[family, given, "", "", ""])));
 
     if let Some(v) = contact
         .email
