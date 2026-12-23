@@ -6,14 +6,24 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     ignore:
+      # Breaking upgrades that need code changes; tracked in issue #69.
+      # Not security updates: cargo audit reports nothing for the current versions.
       # Newer uuid releases need a newer rustc than the promised MSRV 1.85.
       - dependency-name: uuid
         versions: [">=1.27.0"]
-      # Next RustCrypto generation: must move together with argon2 and sha2.
+      # Next RustCrypto generation: must move together.
+      - dependency-name: argon2
+        versions: [">=0.6.0"]
       - dependency-name: password-hash
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+        versions: [">=0.6.0"]
+      - dependency-name: sha2
+        versions: [">=0.11.0"]
       - dependency-name: hmac
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+        versions: [">=0.13.0"]
+      - dependency-name: rand
+        versions: [">=0.9.0"]
+      - dependency-name: quick-xml
+        versions: [">=0.42.0"]
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
